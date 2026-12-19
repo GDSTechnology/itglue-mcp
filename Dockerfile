@@ -1,4 +1,4 @@
-FROM node:26-alpine AS builder
+FROM node:26.15.1-alpine AS builder
 
 WORKDIR /app
 
@@ -12,7 +12,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM node:26-alpine AS runner
+FROM node:26.15.1-alpine AS runner
 
 LABEL io.modelcontextprotocol.server.name="io.github.WYRE-AI/itglue-mcp"
 
