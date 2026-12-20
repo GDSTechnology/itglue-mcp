@@ -22,8 +22,10 @@ vi.stubGlobal("fetch", mockFetch);
 import {
   buildUserMetricsDateFilter,
   buildFolderPickerOptions,
+  clampPageSize,
   cleanCredential,
   createClient,
+  MAX_PAGE_SIZE,
   createDocumentWithContent,
   createMcpServer,
   folderedDocumentsIncludedNote,
@@ -347,16 +349,22 @@ describe("Tool Definitions", () => {
     { name: "search_passwords", requiredFields: [] as string[], properties: ["organization_id", "name", "password_category_id", "url", "username", "page_size", "page_number", "sort"] },
     { name: "get_password", requiredFields: ["id"], properties: ["id", "show_password"] },
     { name: "search_documents", requiredFields: ["organization_id"] as string[], properties: ["organization_id", "name", "page_size", "page_number", "sort"] },
-    { name: "get_document", requiredFields: ["organization_id", "id"], properties: ["organization_id", "id"] },
+    { name: "get_document", requiredFields: ["id"], properties: ["organization_id", "id"] },
     { name: "list_document_folders", requiredFields: ["organization_id"], properties: ["organization_id", "name", "page_size", "page_number"] },
     { name: "create_document", requiredFields: ["organization_id", "name"], properties: ["organization_id", "name", "content"] },
+    { name: "update_document", requiredFields: ["document_id", "name"], properties: ["document_id", "name"] },
+    { name: "delete_document", requiredFields: ["document_id"], properties: ["document_id"] },
     { name: "list_document_sections", requiredFields: ["document_id"], properties: ["document_id"] },
     { name: "create_document_section", requiredFields: ["document_id", "section_type", "content"], properties: ["document_id", "section_type", "content"] },
     { name: "update_document_section", requiredFields: ["document_id", "section_id", "content"], properties: ["document_id", "section_id", "content"] },
     { name: "delete_document_section", requiredFields: ["document_id", "section_id"], properties: ["document_id", "section_id"] },
+    { name: "create_attachment", requiredFields: ["resource_type", "resource_id", "file_name", "content"], properties: ["resource_type", "resource_id", "file_name", "content"] },
+    { name: "list_attachments", requiredFields: ["resource_type", "resource_id"], properties: ["resource_type", "resource_id"] },
     { name: "publish_document", requiredFields: ["document_id"], properties: ["document_id"] },
     { name: "archive_document", requiredFields: ["document_id"], properties: ["document_id"] },
     { name: "unarchive_document", requiredFields: ["document_id"], properties: ["document_id"] },
+    { name: "archive_configuration", requiredFields: ["configuration_id"], properties: ["configuration_id"] },
+    { name: "unarchive_configuration", requiredFields: ["configuration_id"], properties: ["configuration_id"] },
     { name: "search_flexible_assets", requiredFields: ["flexible_asset_type_id"], properties: ["flexible_asset_type_id", "organization_id", "name", "page_size", "page_number", "sort"] },
     { name: "list_flexible_asset_types", requiredFields: [], properties: ["organization_id"] },
     { name: "search_user_metrics", requiredFields: [] as string[], properties: ["user_id", "organization_id", "resource_type", "start_date", "end_date", "sort", "page_size", "page_number"] },
@@ -374,8 +382,8 @@ describe("Tool Definitions", () => {
     });
   });
 
-  it("should have 25 tools total", () => {
-    expect(tools.length).toBe(25);
+  it("should have 31 tools total", () => {
+    expect(tools.length).toBe(31);
   });
 });
 
@@ -1110,7 +1118,7 @@ describe("Unknown Tool Handling", () => {
     const client = await connectClient();
     const { tools } = await client.listTools();
 
-    expect(tools.length).toBe(25);
+    expect(tools.length).toBe(31);
     // Every advertised tool must reach a real branch — not the Unknown-tool
     // default — so a rename in the ListTools block can't drift from the switch.
     for (const tool of tools) {
@@ -1492,6 +1500,50 @@ describe("Query String Building", () => {
   });
 });
 
+describe("page[size] clamping", () => {
+  it("exposes 1000 as the documented IT Glue maximum", () => {
+    expect(MAX_PAGE_SIZE).toBe(1000);
+  });
+
+  it("passes through sizes within range", () => {
+    expect(clampPageSize(1)).toBe(1);
+    expect(clampPageSize(50)).toBe(50);
+    expect(clampPageSize(1000)).toBe(1000);
+  });
+
+  it("clamps anything above the maximum down to it", () => {
+    expect(clampPageSize(1001)).toBe(1000);
+    expect(clampPageSize(5000)).toBe(1000);
+    expect(clampPageSize(Number.MAX_SAFE_INTEGER)).toBe(1000);
+  });
+
+  it("floors fractional sizes so the query string stays an integer", () => {
+    expect(clampPageSize(10.9)).toBe(10);
+  });
+
+  it("returns null for values that are not a usable page size", () => {
+    // null means "omit page[size] and let IT Glue apply its own default",
+    // which is friendlier than sending page[size]=0 or page[size]=NaN.
+    expect(clampPageSize(0)).toBeNull();
+    expect(clampPageSize(-1)).toBeNull();
+    expect(clampPageSize(undefined)).toBeNull();
+    expect(clampPageSize(null)).toBeNull();
+    expect(clampPageSize("not a number")).toBeNull();
+    expect(clampPageSize(Number.NaN)).toBeNull();
+    expect(clampPageSize(Number.POSITIVE_INFINITY)).toBeNull();
+  });
+
+  it("applies the clamp on the outbound query string, not just at the tool boundary", async () => {
+    mockFetch.mockClear();
+    mockFetch.mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])));
+    const client = createClient({ apiKey: "k", region: "us" });
+    await client.request("/organizations", { page: { size: 9999, number: 1 } });
+
+    const url = decodeURIComponent(mockFetch.mock.calls[0][0] as string);
+    expect(url).toContain("page[size]=1000");
+  });
+});
+
 describe("MCP Response Format", () => {
   it("should format successful response with text content", () => {
     const data = { id: "123", name: "Test" };
@@ -1624,10 +1676,10 @@ describe("Locations tools (round-trip)", () => {
     );
   });
 
-  it("exposes 25 tools total", async () => {
+  it("exposes 31 tools total", async () => {
     const client = await connectLocationsClient();
     const { tools } = await client.listTools();
-    expect(tools.length).toBe(25);
+    expect(tools.length).toBe(31);
   });
 
   it("search_locations queries /locations filtered by organization and city", async () => {
@@ -2168,9 +2220,13 @@ describe("Core tools (round-trip)", () => {
 
     it("passes the name filter through as filter[name]", async () => {
       const client = await connectCoreClient();
-      mockFetch.mockResolvedValueOnce(
-        createMockResponse(createJsonApiResponse([]))
-      );
+      // The exact-match query comes back empty here, which triggers the
+      // name-fallback search (see the "name fallback" tests below) — queue a
+      // second empty page for it so that fallback doesn't hit an unconfigured
+      // mock.
+      mockFetch
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])));
 
       await client.callTool({
         name: "search_organizations",
@@ -2205,11 +2261,30 @@ describe("Core tools (round-trip)", () => {
       expect(url).toContain("page[number]=2");
     });
 
-    it("sends the API key and JSON:API headers on the handler's own request", async () => {
+    it("clamps an over-large page_size to the API maximum instead of forwarding it", async () => {
       const client = await connectCoreClient();
       mockFetch.mockResolvedValueOnce(
         createMockResponse(createJsonApiResponse([]))
       );
+
+      await client.callTool({
+        name: "search_organizations",
+        arguments: { name: "Acme", page_size: 5000 },
+      });
+
+      // Tool schemas advertise "max 1000", but a description is only a hint.
+      // Without the clamp this went out as page[size]=5000 and IT Glue
+      // rejected the whole call.
+      const url = decodedUrl();
+      expect(url).toContain("page[size]=1000");
+      expect(url).not.toContain("page[size]=5000");
+    });
+
+    it("sends the API key and JSON:API headers on the handler's own request", async () => {
+      const client = await connectCoreClient();
+      mockFetch
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])));
 
       await client.callTool({
         name: "search_organizations",
@@ -2221,6 +2296,137 @@ describe("Core tools (round-trip)", () => {
       expect(headers["x-api-key"]).toBe("test-api-key");
       expect(headers["Content-Type"]).toBe("application/vnd.api+json");
       expect(headers["Accept"]).toBe("application/vnd.api+json");
+    });
+
+    describe("name fallback (IT Glue's filter[name] is exact-match only)", () => {
+      it("falls back to a client-side substring match when the exact-match query is empty", async () => {
+        const client = await connectCoreClient();
+        mockFetch
+          // Primary exact-match query: no hit.
+          .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+          // Fallback broad listing: matched client-side.
+          .mockResolvedValueOnce(
+            createMockResponse(
+              createJsonApiResponse([
+                { id: "1", type: "organizations", attributes: { name: "Acme Corp Pty Ltd" } },
+                { id: "2", type: "organizations", attributes: { name: "Beta Inc" } },
+              ])
+            )
+          );
+
+        const result = await client.callTool({
+          name: "search_organizations",
+          arguments: { name: "acme" },
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        // Fallback request drops the (broken) exact-match name filter.
+        expect(decodedUrl(1)).not.toContain("filter[name]");
+        expect(decodedUrl(1)).toContain("page[size]=1000");
+
+        const text = firstText(result);
+        expect(text).toContain("client-side, case-insensitive");
+        expect(text).toContain("Acme Corp Pty Ltd");
+        expect(text).not.toContain("Beta Inc");
+      });
+
+      it("does not fall back when the exact-match query already found something", async () => {
+        const client = await connectCoreClient();
+        mockFetch.mockResolvedValueOnce(
+          createMockResponse(
+            createJsonApiResponse([
+              { id: "1", type: "organizations", attributes: { name: "Acme Corp" } },
+            ])
+          )
+        );
+
+        const result = await client.callTool({
+          name: "search_organizations",
+          arguments: { name: "Acme Corp" },
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(firstText(result)).not.toContain("client-side");
+      });
+
+      it("preserves other filters and pagination on the fallback request", async () => {
+        const client = await connectCoreClient();
+        mockFetch
+          .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+          .mockResolvedValueOnce(
+            createMockResponse(
+              createJsonApiResponse([
+                { id: "1", type: "organizations", attributes: { name: "Acme Corp" } },
+              ])
+            )
+          );
+
+        await client.callTool({
+          name: "search_organizations",
+          arguments: { name: "acme", organization_type_id: 7, sort: "-name" },
+        });
+
+        const fallbackUrl = decodedUrl(1);
+        expect(fallbackUrl).toContain("filter[organization-type-id]=7");
+        expect(fallbackUrl).toContain("sort=-name");
+        expect(fallbackUrl).not.toContain("filter[name]");
+      });
+
+      it("slices the client-side matches by the caller's requested page", async () => {
+        const client = await connectCoreClient();
+        mockFetch
+          .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+          .mockResolvedValueOnce(
+            createMockResponse(
+              createJsonApiResponse(
+                Array.from({ length: 3 }, (_, i) => ({
+                  id: String(i + 1),
+                  type: "organizations",
+                  attributes: { name: `Acme Corp ${i + 1}` },
+                }))
+              )
+            )
+          );
+
+        const result = await client.callTool({
+          name: "search_organizations",
+          arguments: { name: "acme", page_size: 2, page_number: 2 },
+        });
+
+        const text = firstText(result);
+        expect(text).toContain("Acme Corp 3");
+        expect(text).not.toContain("Acme Corp 1");
+        expect(text).not.toContain("Acme Corp 2");
+        expect(text).toContain('"totalCount": 3');
+        expect(text).toContain('"currentPage": 2');
+      });
+
+      it("flags a capped fallback listing when more pages exist beyond the cap", async () => {
+        const client = await connectCoreClient();
+        mockFetch.mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])));
+        // 5 pages (NAME_FALLBACK_MAX_PAGES), each reporting a next page.
+        for (let i = 0; i < 5; i++) {
+          mockFetch.mockResolvedValueOnce(
+            createMockResponse(
+              createJsonApiResponse([], {
+                "current-page": i + 1,
+                "next-page": i + 2,
+                "prev-page": i > 0 ? i : null,
+                "total-pages": 10,
+                "total-count": 0,
+              })
+            )
+          );
+        }
+
+        const result = await client.callTool({
+          name: "search_organizations",
+          arguments: { name: "nonexistent" },
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(6);
+        expect(firstText(result)).toContain("capped");
+      });
     });
   });
 
@@ -2833,6 +3039,80 @@ describe("Document section tools (round-trip)", () => {
     });
   });
 
+  describe("create_attachment", () => {
+    it("POSTs to the resource's attachments relationship", async () => {
+      const client = await connectSectionsClient();
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse({
+          data: { id: "6001", type: "attachments", attributes: { "file-name": "runbook.pdf" } },
+        })
+      );
+
+      await client.callTool({
+        name: "create_attachment",
+        arguments: {
+          resource_type: "configurations",
+          resource_id: 4242,
+          file_name: "runbook.pdf",
+          content: "aGVsbG8=",
+        },
+      });
+
+      const { url, init } = requestOf();
+      expect(url).toBe(
+        "https://api.itglue.com/configurations/4242/relationships/attachments"
+      );
+      expect(init.method).toBe("POST");
+
+      const body = bodyOf() as {
+        data: { type: string; attributes: { attachment: Record<string, unknown> } };
+      };
+      expect(body.data.type).toBe("attachments");
+      expect(body.data.attributes.attachment.content).toBe("aGVsbG8=");
+      expect(body.data.attributes.attachment.file_name).toBe("runbook.pdf");
+    });
+
+    it("rejects a resource_type IT Glue does not accept attachments on", async () => {
+      const client = await connectSectionsClient();
+      const result = await client.callTool({
+        name: "create_attachment",
+        arguments: {
+          resource_type: "organizations",
+          resource_id: 1,
+          file_name: "x.png",
+          content: "aGVsbG8=",
+        },
+      });
+
+      expect(isError(result)).toBe(true);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("list_attachments", () => {
+    it("GETs the resource's attachments relationship", async () => {
+      const client = await connectSectionsClient();
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse(
+          createJsonApiResponse([
+            { id: "6001", type: "attachments", attributes: { "file-name": "runbook.pdf" } },
+          ])
+        )
+      );
+
+      await client.callTool({
+        name: "list_attachments",
+        arguments: { resource_type: "documents", resource_id: 789 },
+      });
+
+      const { url, init } = requestOf();
+      expect(url).toContain(
+        "https://api.itglue.com/documents/789/relationships/attachments"
+      );
+      expect(init.method ?? "GET").toBe("GET");
+    });
+  });
+
   describe("delete_document_section", () => {
     it("DELETEs the section and confirms by id", async () => {
       const client = await connectSectionsClient();
@@ -2848,6 +3128,9 @@ describe("Document section tools (round-trip)", () => {
         "https://api.itglue.com/documents/789/relationships/sections/1002"
       );
       expect(init.method).toBe("DELETE");
+      expect(init.body).toBeUndefined();
+      const headers = init.headers as Record<string, string>;
+      expect(headers["Content-Type"]).toBeUndefined();
       expect(isError(result)).toBe(false);
       expect(firstText(result)).toContain("Section 1002 deleted successfully");
     });
@@ -2905,6 +3188,181 @@ describe("Document section tools (round-trip)", () => {
     });
   });
 
+  describe("update_document", () => {
+    it("PATCHes /documents/:id with only the supplied name", async () => {
+      const client = await connectSectionsClient();
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse({
+          data: { id: "789", type: "documents", attributes: { name: "Renamed" } },
+        })
+      );
+
+      const result = await client.callTool({
+        name: "update_document",
+        arguments: { document_id: 789, name: "Renamed" },
+      });
+
+      const { url, init } = requestOf();
+      expect(url).toBe("https://api.itglue.com/documents/789");
+      expect(init.method).toBe("PATCH");
+      expect(bodyOf()).toEqual({
+        data: { type: "documents", attributes: { name: "Renamed" } },
+      });
+      expect(isError(result)).toBe(false);
+      expect(firstText(result)).toContain("Renamed");
+    });
+
+    it("coerces a numeric-string document_id and does not forward document_folder_id", async () => {
+      const client = await connectSectionsClient();
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse({
+          data: { id: "789", type: "documents", attributes: { name: "Renamed" } },
+        })
+      );
+
+      await client.callTool({
+        name: "update_document",
+        arguments: { document_id: "789", name: "Renamed", document_folder_id: 42 },
+      });
+
+      const { url } = requestOf();
+      expect(url).toBe("https://api.itglue.com/documents/789");
+      expect(bodyOf()).toEqual({
+        data: { type: "documents", attributes: { name: "Renamed" } },
+      });
+    });
+
+    it("does not advertise document_folder_id", async () => {
+      const client = await connectSectionsClient();
+      const { tools } = await client.listTools();
+      const tool = tools.find((t) => t.name === "update_document");
+      const schema = tool?.inputSchema as {
+        properties?: Record<string, unknown>;
+        required?: string[];
+      };
+      expect(schema.properties).not.toHaveProperty("document_folder_id");
+      expect(schema.required).toEqual(["document_id", "name"]);
+      const decimalId = {
+        anyOf: [
+          { type: "integer", minimum: 1 },
+          { type: "string", pattern: "^[1-9][0-9]*$" },
+        ],
+      };
+      expect(schema.properties?.document_id).toEqual({
+        description: "The document ID to rename. A numeric string is accepted.",
+        ...decimalId,
+      });
+      const deleteTool = tools.find((t) => t.name === "delete_document");
+      const deleteSchema = deleteTool?.inputSchema as {
+        properties?: Record<string, unknown>;
+      };
+      expect(deleteSchema.properties?.document_id).toEqual({
+        description: "The document ID to delete. A numeric string is accepted.",
+        ...decimalId,
+      });
+    });
+
+    it("rejects an empty name without calling the API", async () => {
+      const client = await connectSectionsClient();
+      const result = await client.callTool({
+        name: "update_document",
+        arguments: { document_id: 789, name: "   " },
+      });
+
+      expect(isError(result)).toBe(true);
+      expect(firstText(result)).toContain("name must be a non-empty string");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("rejects a folder-only update", async () => {
+      const client = await connectSectionsClient();
+      const result = await client.callTool({
+        name: "update_document",
+        arguments: { document_id: 789, document_folder_id: null },
+      });
+
+      expect(isError(result)).toBe(true);
+      expect(firstText(result)).toContain("name must be a non-empty string");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("requires document_id", async () => {
+      const client = await connectSectionsClient();
+      const result = await client.callTool({
+        name: "update_document",
+        arguments: { name: "x" },
+      });
+
+      expect(isError(result)).toBe(true);
+      expect(firstText(result)).toContain("document_id is required");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("rejects a non-numeric document_id", async () => {
+      const client = await connectSectionsClient();
+      const result = await client.callTool({
+        name: "update_document",
+        arguments: { document_id: "nope", name: "x" },
+      });
+
+      expect(isError(result)).toBe(true);
+      expect(firstText(result)).toContain("document_id is required");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("delete_document", () => {
+    // IT Glue only supports bulk destroy for documents — pin the verb, path
+    // and body so nobody "fixes" it to the non-existent DELETE /documents/:id.
+    it("DELETEs /documents with the id in a JSON:API body", async () => {
+      const client = await connectSectionsClient();
+      mockFetch.mockResolvedValueOnce(createMockResponse(null, 204));
+
+      const result = await client.callTool({
+        name: "delete_document",
+        arguments: { document_id: 789 },
+      });
+
+      const { url, init } = requestOf();
+      expect(url).toBe("https://api.itglue.com/documents");
+      expect(init.method).toBe("DELETE");
+      const headers = init.headers as Record<string, string>;
+      expect(headers["Content-Type"]).toBe("application/vnd.api+json");
+      expect(headers.Accept).toBe("application/vnd.api+json");
+      expect(bodyOf()).toEqual({
+        data: [{ type: "documents", attributes: { id: 789 } }],
+      });
+      expect(isError(result)).toBe(false);
+      expect(firstText(result)).toContain("Document 789 deleted successfully");
+    });
+
+    it("coerces a numeric-string document_id into the bulk-destroy body", async () => {
+      const client = await connectSectionsClient();
+      mockFetch.mockResolvedValueOnce(createMockResponse(null, 204));
+
+      await client.callTool({
+        name: "delete_document",
+        arguments: { document_id: "789" },
+      });
+
+      expect(bodyOf()).toEqual({
+        data: [{ type: "documents", attributes: { id: 789 } }],
+      });
+    });
+
+    it("requires document_id", async () => {
+      const client = await connectSectionsClient();
+      const result = await client.callTool({
+        name: "delete_document",
+        arguments: {},
+      });
+
+      expect(isError(result)).toBe(true);
+      expect(firstText(result)).toContain("document_id is required");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
+
   describe("archive_document / unarchive_document", () => {
     // Pins the URL, verb and payload so a refactor can't silently omit
     // `archived` or invent a non-existent /archive sub-endpoint.
@@ -2941,6 +3399,62 @@ describe("Document section tools (round-trip)", () => {
         expect(isError(result)).toBe(true);
         expect(firstText(result)).toContain("document_id is required");
         expect(mockFetch).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  describe("archive_configuration / unarchive_configuration", () => {
+    // Pins the URL, verb and payload so a refactor can't silently omit
+    // `archived` or invent a non-existent /archive sub-endpoint.
+    it.each([
+      ["archive_configuration", true],
+      ["unarchive_configuration", false],
+    ])("%s PATCHes /configurations/:id with archived=%s", async (tool, archived) => {
+      const client = await connectSectionsClient();
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse({
+          data: { id: "789", type: "configurations", attributes: { archived } },
+        })
+      );
+
+      await client.callTool({
+        name: tool as string,
+        arguments: { configuration_id: 789 },
+      });
+
+      const { url, init } = requestOf();
+      expect(url).toBe("https://api.itglue.com/configurations/789");
+      expect(init.method).toBe("PATCH");
+      expect(bodyOf()).toEqual({
+        data: { type: "configurations", attributes: { archived } },
+      });
+    });
+
+    it.each(["archive_configuration", "unarchive_configuration"])(
+      "%s requires configuration_id",
+      async (tool) => {
+        const client = await connectSectionsClient();
+        const result = await client.callTool({ name: tool, arguments: {} });
+
+        expect(isError(result)).toBe(true);
+        expect(firstText(result)).toContain("configuration_id is required");
+        expect(mockFetch).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each(["archive_configuration", "unarchive_configuration"])(
+      "%s surfaces an IT Glue API error instead of reporting success",
+      async (tool) => {
+        const client = await connectSectionsClient();
+        mockFetch.mockResolvedValueOnce(createErrorResponse(404, "Not Found"));
+
+        const result = await client.callTool({
+          name: tool,
+          arguments: { configuration_id: 789 },
+        });
+
+        expect(isError(result)).toBe(true);
+        expect(firstText(result)).toContain("404");
       }
     );
   });
@@ -3017,6 +3531,138 @@ describe("Document folder access (API-key-first, round-trip)", () => {
       expect(text).not.toContain("ROOT-LEVEL");
       // Folder membership is surfaced on each returned document.
       expect(text).toContain('"documentFolderId": 42');
+    });
+
+    it("filters by name client-side when IT Glue ignores filter[name] alongside the folder filter", async () => {
+      const client = await connectClient({ apiKey: "test-api-key" });
+      // Observed against a live tenant: with filter[document_folder_id]=null,
+      // IT Glue returns every document in the organization and ignores
+      // filter[name]. That used to be returned as if it were the search result.
+      const everything = createJsonApiResponse([
+        { id: "1", type: "documents", attributes: { name: "Teams Call reporting", "document-folder-id": 42 } },
+        { id: "2", type: "documents", attributes: { name: "Veeam DR runbook", "document-folder-id": 7 } },
+        { id: "3", type: "documents", attributes: { name: "debug.log" } },
+      ]);
+      mockFetch
+        .mockResolvedValueOnce(createMockResponse(everything))
+        .mockResolvedValueOnce(createMockResponse(everything));
+
+      const result = await client.callTool({
+        name: "search_documents",
+        arguments: { organization_id: 123, name: "veeam" },
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(decodedUrl(0)).toContain("filter[name]=veeam");
+      // The fallback listing drops the ignored name filter and stays folder-inclusive.
+      expect(decodedUrl(1)).not.toContain("filter[name]");
+      expect(decodedUrl(1)).toContain("filter[document_folder_id]=null");
+      const text = firstText(result);
+      expect(text).toContain("client-side, case-insensitive");
+      expect(text).toContain("Veeam DR runbook");
+      expect(text).not.toContain("Teams Call reporting");
+      expect(text).not.toContain("debug.log");
+    });
+
+    it("keeps an honoured exact-match document result without a fallback request", async () => {
+      const client = await connectClient({ apiKey: "test-api-key" });
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse(
+          createJsonApiResponse([
+            { id: "2", type: "documents", attributes: { name: "Veeam DR runbook" } },
+          ])
+        )
+      );
+
+      const result = await client.callTool({
+        name: "search_documents",
+        arguments: { organization_id: 123, name: "Veeam DR runbook" },
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(firstText(result)).not.toContain("client-side");
+    });
+
+    it("keeps the fallback's pagination on later pages of an ignored-filter search", async () => {
+      // Listing [Alpha, Veeam A, Veeam B], page_size 1. IT Glue ignores
+      // filter[name], so its unfiltered page 2 is "Veeam A" - which happens to
+      // match. Page 2 must still come from the fallback: "Veeam B", with the
+      // fallback's totals, not a repeat of "Veeam A".
+      const client = await connectClient({ apiKey: "test-api-key" });
+      const doc = (id: string, name: string) => ({ id, type: "documents", attributes: { name } });
+      const all = [doc("1", "Alpha"), doc("2", "Veeam A"), doc("3", "Veeam B")];
+      const unfilteredPage = (n: number) =>
+        createJsonApiResponse([all[n - 1]], {
+          "current-page": n,
+          "next-page": n < 3 ? n + 1 : null,
+          "prev-page": n > 1 ? n - 1 : null,
+          "total-pages": 3,
+          "total-count": 3,
+        });
+      mockFetch
+        // Requested page 2: the vendor ignores the name filter -> "Veeam A".
+        .mockResolvedValueOnce(createMockResponse(unfilteredPage(2)))
+        // Page-1 probe decides the domain: "Alpha" proves the filter was ignored.
+        .mockResolvedValueOnce(createMockResponse(unfilteredPage(1)))
+        // Fallback listing (page size 1000): everything, one page.
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse(all)));
+
+      const result = await client.callTool({
+        name: "search_documents",
+        arguments: { organization_id: 123, name: "veeam", page_size: 1, page_number: 2 },
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(decodedUrl(1)).toContain("page[number]=1");
+      const text = firstText(result);
+      expect(text).toContain("client-side, case-insensitive");
+      expect(text).toContain("Veeam B");
+      expect(text).not.toContain("Veeam A");
+      // Metadata is the fallback's (2 matches), not the vendor's unfiltered 3.
+      expect(text).toContain('"totalCount": 2');
+      expect(text).toContain('"totalPages": 2');
+      expect(text).toContain('"currentPage": 2');
+    });
+
+    it("never passes a non-matching document through when only page 1 happens to match", async () => {
+      // Unfiltered listing [Veeam A, Alpha], page_size 1, page 2. Page 1 holds
+      // only a name containing "veeam", but not one EQUAL to it, and page 2's
+      // "Alpha" is a definite non-match: the fallback must run and exclude it.
+      const client = await connectClient({ apiKey: "test-api-key" });
+      const veeamA = { id: "1", type: "documents", attributes: { name: "Veeam A" } };
+      const alpha = { id: "2", type: "documents", attributes: { name: "Alpha" } };
+      mockFetch
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([alpha])))
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([veeamA])))
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([veeamA, alpha])));
+
+      const result = await client.callTool({
+        name: "search_documents",
+        arguments: { organization_id: 123, name: "veeam", page_size: 1, page_number: 2 },
+      });
+
+      const text = firstText(result);
+      expect(text).toContain("client-side, case-insensitive");
+      expect(text).not.toContain("Alpha");
+      expect(text).toContain('"totalCount": 1');
+    });
+
+    it("keeps IT Glue's own paging on later pages when page 1 honoured the exact match", async () => {
+      const client = await connectClient({ apiKey: "test-api-key" });
+      const exact = { id: "9", type: "documents", attributes: { name: "Veeam DR runbook" } };
+      mockFetch
+        // Requested page 2 of an honoured exact match: empty (past the end).
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+        // Page-1 probe: the filter was honoured.
+        .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([exact])));
+
+      const result = await client.callTool({
+        name: "search_documents",
+        arguments: { organization_id: 123, name: "Veeam DR runbook", page_number: 2 },
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(firstText(result)).not.toContain("client-side");
     });
 
     it("omits heavy document body content from list results (metadata only)", async () => {
@@ -3151,6 +3797,111 @@ describe("Document folder access (API-key-first, round-trip)", () => {
       expect(isError(result)).toBe(true);
       expect(firstText(result)).toContain("Documents module");
     });
+
+    describe("name fallback (IT Glue's filter[name] is exact-match only)", () => {
+      it("falls back to a client-side substring match when the exact-match query is empty", async () => {
+        const client = await connectClient({ apiKey: "test-api-key" });
+        mockFetch
+          // Primary exact-match query (folder-inclusive null-filter attempt): no hit.
+          .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+          // Fallback broad listing (its own null-filter attempt): matched client-side.
+          .mockResolvedValueOnce(
+            createMockResponse(
+              createJsonApiResponse([
+                { id: "1", type: "documents", attributes: { name: "Change Management SOP" } },
+                { id: "2", type: "documents", attributes: { name: "Onboarding Checklist" } },
+              ])
+            )
+          );
+
+        const result = await client.callTool({
+          name: "search_documents",
+          arguments: { organization_id: 123, name: "change" },
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        expect(decodedUrl(0)).toContain("filter[name]=change");
+        expect(decodedUrl(1)).not.toContain("filter[name]");
+
+        const text = firstText(result);
+        expect(text).toContain("client-side, case-insensitive");
+        expect(text).toContain("Change Management SOP");
+        expect(text).not.toContain("Onboarding Checklist");
+      });
+
+      it("does not fall back when the exact-match query already found something", async () => {
+        const client = await connectClient({ apiKey: "test-api-key" });
+        mockFetch.mockResolvedValueOnce(
+          createMockResponse(
+            createJsonApiResponse([
+              { id: "1", type: "documents", attributes: { name: "Change Management SOP" } },
+            ])
+          )
+        );
+
+        const result = await client.callTool({
+          name: "search_documents",
+          arguments: { organization_id: 123, name: "Change Management SOP" },
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(firstText(result)).not.toContain("client-side");
+      });
+
+      it("keeps the explicit document_folder_id scope on the fallback request", async () => {
+        const client = await connectClient({ apiKey: "test-api-key" });
+        mockFetch
+          .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+          .mockResolvedValueOnce(
+            createMockResponse(
+              createJsonApiResponse([
+                { id: "1", type: "documents", attributes: { name: "Change Management SOP" } },
+              ])
+            )
+          );
+
+        await client.callTool({
+          name: "search_documents",
+          arguments: { organization_id: 123, document_folder_id: 42, name: "change" },
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        expect(decodedUrl(0)).toContain("filter[document-folder-id]=42");
+        expect(decodedUrl(1)).toContain("filter[document-folder-id]=42");
+        expect(decodedUrl(1)).not.toContain("filter[name]");
+      });
+
+      it("shows the ROOT-LEVEL scope note when the fallback itself degrades to unfiltered, even though the primary attempt was folder-inclusive", async () => {
+        const client = await connectClient({ apiKey: "test-api-key" });
+        mockFetch
+          // Primary query: folder-inclusive null-filter attempt succeeds, but empty.
+          .mockResolvedValueOnce(createMockResponse(createJsonApiResponse([])))
+          // Fallback page 1 re-negotiates independently and degrades all the
+          // way down to the legacy root-only listing.
+          .mockResolvedValueOnce(createErrorResponse(400, "bad filter"))
+          .mockResolvedValueOnce(createErrorResponse(422, "unprocessable"))
+          .mockResolvedValueOnce(
+            createMockResponse(
+              createJsonApiResponse([
+                { id: "1", type: "documents", attributes: { name: "Change Log" } },
+              ])
+            )
+          );
+
+        const result = await client.callTool({
+          name: "search_documents",
+          arguments: { organization_id: 123, name: "change" },
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(4);
+        const text = firstText(result);
+        // The response reflects the fallback's actual (root-only) scope, not
+        // the primary attempt's folder-inclusive one.
+        expect(text).toContain("ROOT-LEVEL");
+        expect(text).not.toContain("includes documents inside folders");
+        expect(text).toContain("Change Log");
+      });
+    });
   });
 
   // search_documents strips bodies to stay small, so the full document body MUST
@@ -3177,20 +3928,91 @@ describe("Document folder access (API-key-first, round-trip)", () => {
         })
       );
 
-      const result = await client.callTool({
+      const result = (await client.callTool({
         name: "get_document",
         arguments: { organization_id: 8250506, id: 20022034 },
-      });
+      })) as { structuredContent?: Record<string, unknown> };
 
-      const text = firstText(result);
-      // The body the list tool omits is present here in full.
-      expect(text).toContain("FULL_BODY_MARKER");
-      expect(text).toContain('"content"');
-      expect(text).toContain("00-1 READ ME");
+      // The body the list tool omits is present here in full, now carried
+      // in structuredContent (SEP-1865 content/structuredContent split) —
+      // the text summary in `content` no longer JSON-dumps the payload.
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(JSON.stringify(structured)).toContain("FULL_BODY_MARKER");
+      expect(structured.content).toBeDefined();
+      // ...and in the text content, which is all that clients such as Claude read.
+      expect(firstText(result)).toContain("FULL_BODY_MARKER");
+      expect(structured.name).toBe("00-1 READ ME");
       // Fetched from the single-document relationship endpoint.
       expect(decodedUrl(0)).toContain(
         "/organizations/8250506/relationships/documents/20022034"
       );
+    });
+
+    // Callers that only hold a document ID (the document write tools take
+    // document_id alone) can still read it. IT Glue's GET /documents/:id returns the same
+    // record as the nested route, organization included.
+    it("reads by ID alone from GET /documents/:id when organization_id is left out", async () => {
+      const client = await connectClient({ apiKey: "test-api-key" });
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse({
+          data: {
+            id: "700001",
+            type: "documents",
+            attributes: {
+              name: "Example Runbook",
+              "organization-id": 4100,
+              "organization-name": "Example Org",
+              "document-folder-id": 52,
+              "published-at": "2026-01-02T03:04:05.000Z",
+              content: [{ "resource-type": "Document::Text", content: "<p>Body text</p>" }],
+            },
+          },
+          meta: {},
+        })
+      );
+
+      const result = (await client.callTool({
+        name: "get_document",
+        arguments: { id: "700001" },
+      })) as { structuredContent?: Record<string, unknown> };
+
+      expect(isError(result)).toBe(false);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const url = decodedUrl(0);
+      expect(url).toMatch(/\/documents\/700001(\?|$)/);
+      expect(url).not.toContain("/organizations/");
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured.name).toBe("Example Runbook");
+      expect(structured.organizationId).toBe(4100);
+      expect(structured.organizationName).toBe("Example Org");
+      expect(structured.documentFolderId).toBe(52);
+      expect(structured.publishedAt).toBe("2026-01-02T03:04:05.000Z");
+      expect(Array.isArray(structured.content)).toBe(true);
+      const card = structured._card as { organization?: string; sections?: unknown[] };
+      expect(card.organization).toBe("Example Org");
+      expect(card.sections).toEqual([{ text: "Body text" }]);
+    });
+
+    it("only requires id in its input schema", async () => {
+      const client = await connectClient({ apiKey: "test-api-key" });
+      const { tools } = await client.listTools();
+      const tool = tools.find((t) => t.name === "get_document");
+      expect(tool?.inputSchema.required).toEqual(["id"]);
+      expect(tool?.inputSchema.properties).toHaveProperty("organization_id");
+    });
+
+    it.each([
+      [{}, "id"],
+      [{ id: "5/../12" }, "id"],
+      [{ id: "0" }, "id"],
+      [{ id: "700001", organization_id: "4100/../9" }, "organization_id"],
+      [{ id: "700001", organization_id: -1 }, "organization_id"],
+    ])("refuses %j before sending a request", async (args, field) => {
+      const client = await connectClient({ apiKey: "test-api-key" });
+      const result = await client.callTool({ name: "get_document", arguments: args });
+      expect(isError(result)).toBe(true);
+      expect(firstText(result)).toContain(field);
+      expect(mockFetch).not.toHaveBeenCalled();
     });
   });
 

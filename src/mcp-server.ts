@@ -14,11 +14,14 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import { elicitSelection, elicitText } from "./utils/elicitation.js";
 import { registerPromptHandlers } from "./prompts.js";
 import { registerResourceHandlers } from "./resources.js";
 import { buildDocumentCard, DOCUMENT_CARD_META } from "./card.builder.js";
+import { applyUntrustedContentMarkers } from "./utils/untrusted-content.js";
+import { ITGlueRateLimitError, fetchWithRateLimitRetry, retryAfterSecondsOf } from "./rate-limit.js";
 
 
 // IT Glue region configuration
@@ -83,6 +86,31 @@ export const USER_METRIC_SORT_FIELDS = [
 ] as const;
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Largest `page[size]` the IT Glue API accepts. Anything above this is
+ * rejected by the server, so an over-large request is a failed call rather
+ * than a big page.
+ */
+export const MAX_PAGE_SIZE = 1000;
+
+/**
+ * Clamp a caller-supplied `page[size]` into the range IT Glue accepts.
+ *
+ * Every tool advertises "max 1000" in its schema, but a schema description is
+ * a hint, not a constraint — nothing stopped a model from asking for 5000 and
+ * getting an opaque API error back. Clamping here, at the single point where
+ * `page[size]` is serialised onto the query string, means no call site can
+ * bypass it (including the folder picker's hard-coded 1000).
+ *
+ * Returns `null` for values that aren't a usable page size, so the caller
+ * omits the parameter and lets IT Glue apply its own default.
+ */
+export function clampPageSize(size: unknown): number | null {
+  const n = Number(size);
+  if (!Number.isFinite(n) || n < 1) return null;
+  return Math.min(Math.floor(n), MAX_PAGE_SIZE);
+}
 
 /**
  * Maximum end-minus-start difference IT Glue accepts on `filter[date]`.
@@ -215,7 +243,63 @@ function apiErrorStatus(err: unknown): number | null {
   return match ? Number(match[1]) : null;
 }
 
+/**
+ * Coerce a tool argument to a positive integer.
+ *
+ * MCP hosts sometimes send numeric IDs as strings. Missing, blank, NaN,
+ * non-integer, zero, and negative values are rejected.
+ */
+function positiveInteger(value: unknown): number | undefined {
+  const numeric =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isInteger(numeric) || numeric <= 0) return undefined;
+  return numeric;
+}
+
+/**
+ * Record types that IT Glue accepts attachments on, as the plural path segment
+ * used by `/:resource_type/:resource_id/relationships/attachments`.
+ *
+ * Kept as an explicit list rather than a free-text string so a wrong path is
+ * rejected by the schema instead of returning a 404 from the API.
+ */
+export const ATTACHABLE_RESOURCE_TYPES = [
+  "checklists",
+  "checklist_templates",
+  "configurations",
+  "contacts",
+  "documents",
+  "domains",
+  "flexible_assets",
+  "locations",
+  "passwords",
+  "ssl_certificates",
+  "tickets",
+] as const;
+
+/**
+ * Rejects a base64 payload that still carries its data: URI prefix.
+ *
+ * IT Glue stores whatever it is given, so a prefixed string uploads "cleanly"
+ * and produces a corrupt file that only shows up when someone opens it. Cheaper
+ * to refuse it here than to debug a broken image later.
+ */
+function stripDataUriPrefix(content: string): string {
+  const match = content.match(/^data:[^;,]*;base64,(.*)$/s);
+  return match ? match[1] : content;
+}
+
 // Simple IT Glue client
+/** Per-attempt timeout for IT Glue API calls. */
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/** Wait to report when a 429 has no Retry-After (IT Glue's window is 3,000 requests per 5 minutes). */
+const DEFAULT_RETRY_AFTER_SECONDS = 60;
+
 export class ITGlueClient {
   private readonly apiKey?: string;
   private readonly jwt?: string;
@@ -276,7 +360,8 @@ export class ITGlueClient {
         }
       } else if (key === "page" && typeof value === "object") {
         const pageObj = value as { size?: number; number?: number };
-        if (pageObj.size) searchParams.append("page[size]", String(pageObj.size));
+        const size = clampPageSize(pageObj.size);
+        if (size !== null) searchParams.append("page[size]", String(size));
         if (pageObj.number) searchParams.append("page[number]", String(pageObj.number));
       } else if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
         searchParams.append(key, String(value));
@@ -287,13 +372,45 @@ export class ITGlueClient {
     return queryString ? `?${queryString}` : "";
   }
 
+  /**
+   * fetch() with the bounded rate-limit retry (see rate-limit.ts) and a fresh
+   * timeout per attempt. Throws "IT Glue API error (<status>): ..." on any
+   * non-2xx; a 429 that outlasts the retry also says "Try again in N s.".
+   */
+  private async send(url: string, init: RequestInit): Promise<Response> {
+    const label = `${init.method ?? "GET"} ${new URL(url).pathname}`;
+    const response = await fetchWithRateLimitRetry(url, label, () => ({
+      ...init,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }));
+    if (!response.ok) {
+      const errorBody = await response.text();
+      if (response.status === 429) {
+        const retryAfterSeconds = retryAfterSecondsOf(response) ?? DEFAULT_RETRY_AFTER_SECONDS;
+        throw new ITGlueRateLimitError(
+          `IT Glue API error (429): IT Glue rate-limited the request (HTTP 429). ` +
+            `Try again in ${retryAfterSeconds} s. ${errorBody}`,
+          retryAfterSeconds
+        );
+      }
+      // A 503 that still carries Retry-After (over the cap, retries used up,
+      // or a write that is never replayed) keeps the requested wait.
+      const retryAfterSeconds = response.status === 503 ? retryAfterSecondsOf(response) : undefined;
+      if (retryAfterSeconds !== undefined) {
+        throw new Error(`IT Glue API error (503): Try again in ${retryAfterSeconds} s. ${errorBody}`);
+      }
+      throw new Error(`IT Glue API error (${response.status}): ${errorBody}`);
+    }
+    return response;
+  }
+
   async request<T>(
     path: string,
     params: Record<string, unknown> = {}
   ): Promise<{ data: T[]; meta: PaginationMeta }> {
     const url = `${this.baseUrl}${path}${this.buildQueryString(params)}`;
 
-    const response = await fetch(url, {
+    const response = await this.send(url, {
       method: "GET",
       headers: {
         ...this.authHeaders(),
@@ -301,11 +418,6 @@ export class ITGlueClient {
         Accept: "application/vnd.api+json",
       },
     });
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`IT Glue API error (${response.status}): ${errorBody}`);
-    }
 
     const json = (await response.json()) as JsonApiResponse;
 
@@ -337,7 +449,7 @@ export class ITGlueClient {
   async post<T>(path: string, body: Record<string, unknown>): Promise<T> {
     const url = `${this.baseUrl}${path}`;
 
-    const response = await fetch(url, {
+    const response = await this.send(url, {
       method: "POST",
       headers: {
         ...this.authHeaders(),
@@ -346,11 +458,6 @@ export class ITGlueClient {
       },
       body: JSON.stringify(body),
     });
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`IT Glue API error (${response.status}): ${errorBody}`);
-    }
 
     const json = (await response.json()) as JsonApiResponse;
 
@@ -366,7 +473,7 @@ export class ITGlueClient {
   async patch<T>(path: string, body: Record<string, unknown> = {}): Promise<T> {
     const url = `${this.baseUrl}${path}`;
 
-    const response = await fetch(url, {
+    const response = await this.send(url, {
       method: "PATCH",
       headers: {
         ...this.authHeaders(),
@@ -375,11 +482,6 @@ export class ITGlueClient {
       },
       body: Object.keys(body).length > 0 ? JSON.stringify(body) : undefined,
     });
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`IT Glue API error (${response.status}): ${errorBody}`);
-    }
 
     const json = (await response.json()) as JsonApiResponse;
 
@@ -392,21 +494,28 @@ export class ITGlueClient {
     return deserializeResource(resource) as T;
   }
 
-  async delete(path: string): Promise<void> {
+  /**
+   * Delete a resource. Resolves with no value.
+   *
+   * Most IT Glue deletes are path-addressed and take no body (for example
+   * `DELETE /documents/:id/relationships/sections/:id`). Documents themselves
+   * are the exception: there is no `DELETE /documents/:id`. Permanent
+   * deletion is bulk destroy (`DELETE /documents`), and the caller must pass
+   * the JSON:API body that identifies the records. Omit `body` for
+   * path-addressed deletes.
+   */
+  async delete(path: string, body?: Record<string, unknown>): Promise<void> {
     const url = `${this.baseUrl}${path}`;
 
-    const response = await fetch(url, {
+    await this.send(url, {
       method: "DELETE",
       headers: {
         ...this.authHeaders(),
+        ...(body ? { "Content-Type": "application/vnd.api+json" } : {}),
         Accept: "application/vnd.api+json",
       },
+      body: body ? JSON.stringify(body) : undefined,
     });
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`IT Glue API error (${response.status}): ${errorBody}`);
-    }
   }
 }
 
@@ -782,6 +891,141 @@ export async function requestDocumentsWithFolderDefault(
 }
 
 /**
+ * IT Glue page size cap, used as the fetch size for
+ * {@link searchByNameWithFallback}'s broad listing.
+ */
+const NAME_FALLBACK_PAGE_SIZE = 1000;
+
+/**
+ * Max IT Glue pages {@link searchByNameWithFallback} will walk before giving
+ * up, so a name that matches nothing doesn't walk an entire multi-thousand
+ * -record account one page at a time.
+ */
+const NAME_FALLBACK_MAX_PAGES = 5;
+
+/**
+ * Result of a {@link searchByNameWithFallback} client-side substring search.
+ *
+ * `data` and `meta` describe the CALLER's requested page — not the
+ * underlying IT Glue fetch. Matches are accumulated across the fallback's own
+ * (up to NAME_FALLBACK_MAX_PAGES) requests, at NAME_FALLBACK_PAGE_SIZE each,
+ * before `data` is sliced down to the caller's `page.size`/`page.number` and
+ * `meta` (currentPage/nextPage/prevPage/totalPages/totalCount) is computed
+ * over that accumulated match set, exactly as if it had come back from IT
+ * Glue directly.
+ */
+export interface NameFallbackResult {
+  /** The caller's requested page of matches — already sliced, ready to return as-is. */
+  data: unknown[];
+  /** Pagination over the accumulated matches (not over the underlying IT Glue pages fetched to find them). */
+  meta: PaginationMeta;
+  /**
+   * True when the underlying listing hit NAME_FALLBACK_MAX_PAGES while a
+   * page still reported a `nextPage` — i.e. the search gave up before
+   * exhausting the resource, so `meta.totalCount` (and therefore `data`) may
+   * be missing matches that exist beyond the pages actually walked.
+   */
+  capped: boolean;
+}
+
+/**
+ * True when a `filter[name]` query came back with records that do not match
+ * the name - IT Glue silently ignored the filter. Observed for documents: with
+ * `filter[document_folder_id]=null` (the folder-inclusive listing) IT Glue
+ * returns every document in the organization regardless of `filter[name]`.
+ * An honoured exact-match filter only returns records whose name equals the
+ * filter, so any record whose name is not equal to it (case-insensitively,
+ * ignoring surrounding spaces) proves the filter was dropped. Equality rather
+ * than "contains" matters: an unfiltered page can easily hold only names that
+ * contain the text, but practically never only names that equal it. Records
+ * without a string name are ignored.
+ */
+export function nameFilterWasIgnored(items: unknown[], name: string): boolean {
+  const needle = name.trim().toLowerCase();
+  return items.some((item) => {
+    const itemName = (item as { name?: unknown } | null)?.name;
+    return typeof itemName === "string" && itemName.trim().toLowerCase() !== needle;
+  });
+}
+
+/**
+ * Client-side "contains" search for a resource whose IT Glue `filter[name]`
+ * is exact-match only.
+ *
+ * Organizations and Documents match `filter[name]` exactly rather than
+ * partially, unlike most other IT Glue resources (Configurations, Locations,
+ * Passwords) whose `filter[name]` genuinely does a case-insensitive contains
+ * match. Callers should therefore try the cheap, correct path first — send
+ * `filter[name]` as-is, which is fast and right whenever the caller already
+ * has the exact name — and only reach for this when that comes back empty.
+ *
+ * This walks `fetchPage` at the maximum IT Glue page size, matching `name`
+ * case-insensitively as a substring, until a page reports no `nextPage` or
+ * NAME_FALLBACK_MAX_PAGES is reached (`capped: true` in the latter case — the
+ * result may be incomplete). The caller's requested page is then sliced out
+ * of the accumulated matches, so pagination behaves the same as any other
+ * search result from the tool's perspective. Callers also use it when
+ * {@link nameFilterWasIgnored} shows IT Glue dropped the name filter.
+ */
+export async function searchByNameWithFallback(
+  fetchPage: (page: {
+    size: number;
+    number: number;
+  }) => Promise<{ data: unknown[]; meta: PaginationMeta }>,
+  name: string,
+  page: { size: number; number: number }
+): Promise<NameFallbackResult> {
+  const needle = name.toLowerCase();
+  const matches: unknown[] = [];
+  let capped = false;
+
+  for (let pageNumber = 1; pageNumber <= NAME_FALLBACK_MAX_PAGES; pageNumber++) {
+    const result = await fetchPage({ size: NAME_FALLBACK_PAGE_SIZE, number: pageNumber });
+    for (const item of result.data) {
+      const itemName = (item as { name?: unknown } | null)?.name;
+      if (typeof itemName === "string" && itemName.toLowerCase().includes(needle)) {
+        matches.push(item);
+      }
+    }
+    if (!result.meta.nextPage) break;
+    if (pageNumber === NAME_FALLBACK_MAX_PAGES) capped = true;
+  }
+
+  const totalCount = matches.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / page.size));
+  const start = (page.number - 1) * page.size;
+
+  return {
+    data: matches.slice(start, start + page.size),
+    meta: {
+      currentPage: page.number,
+      nextPage: page.number < totalPages ? page.number + 1 : null,
+      prevPage: page.number > 1 ? page.number - 1 : null,
+      totalPages,
+      totalCount,
+    },
+    capped,
+  };
+}
+
+/**
+ * Advisory note attached when {@link searchByNameWithFallback} produced the
+ * result, so the model doesn't mistake a client-side substring match (and a
+ * possibly-capped one) for IT Glue's own search.
+ */
+export function nameFallbackNote(resource: string, name: string, capped: boolean): string {
+  return (
+    `NOTE: IT Glue's filter[name] matches ${resource} EXACTLY, not partially, so the exact-match ` +
+    `query for "${name}" returned nothing and this result comes from a client-side, case-insensitive ` +
+    `substring match instead.` +
+    (capped
+      ? ` The underlying listing was capped at ${NAME_FALLBACK_MAX_PAGES * NAME_FALLBACK_PAGE_SIZE} ` +
+        `records before matching, so there may be further matches beyond that not reflected here.`
+      : "")
+  );
+}
+
+/**
  * Enumerate an organization's document folders using API-key auth.
  *
  * IT Glue's public API now documents a Document Folders resource, but the
@@ -815,7 +1059,13 @@ export async function listDocumentFoldersViaApiKey(
   }
 
   // The relationship path 404'd — the tenant may expose the public resource
-  // only at the top level.
+  // only at the top level. Note this second path is a probe, not a contract:
+  // the developer docs document the nested
+  // `/organizations/:id/relationships/document_folders` routes and a top-level
+  // bulk `PATCH /document_folders`, but no top-level GET index. It is tried
+  // only after the documented route 404s, and any 401/403/404 here returns
+  // null so the caller falls through to the honest JWT-fallback message rather
+  // than surfacing an API error.
   try {
     return await client.request("/document_folders", {
       ...params,
@@ -935,6 +1185,12 @@ export function createMcpServer(credentialOverrides?: GatewayCredentials): Serve
         tools: {},
         prompts: {},
         resources: {},
+        // MCP Apps (SEP-1865): explicitly declare the extension capability so
+        // clients can negotiate UI support without inferring it from the
+        // presence of ui:// resources (SEP-1724 extensions mechanism).
+        extensions: {
+          "io.modelcontextprotocol/ui": {},
+        },
       },
     }
   );
@@ -1351,21 +1607,23 @@ export function createMcpServer(credentialOverrides?: GatewayCredentials): Serve
       },
       {
         name: "get_document",
-        description: "Get a specific document by ID from IT Glue",
+        description:
+          "Get a specific document by ID from IT Glue, including its sections, its organization (organizationId and organizationName), folder and published dates. organization_id is optional: without it the document is read by ID alone (GET /documents/:id); with it, through the organization (GET /organizations/:organization_id/relationships/documents/:id). Both return the same fields.",
         _meta: DOCUMENT_CARD_META,
         inputSchema: {
           type: "object",
           properties: {
             organization_id: {
               type: "number",
-              description: "Organization ID that owns the document",
+              description:
+                "Optional. Organization ID that owns the document. Leave it out when only the document ID is known.",
             },
             id: {
               type: "string",
               description: "The document ID",
             },
           },
-          required: ["organization_id", "id"],
+          required: ["id"],
         },
       },
       {
@@ -1422,6 +1680,65 @@ export function createMcpServer(credentialOverrides?: GatewayCredentials): Serve
             },
           },
           required: ["organization_id", "name"],
+        },
+      },
+      {
+        name: "update_document",
+        description:
+          "Rename an IT Glue document. Only the name you supply is changed. This does not move the " +
+          "document between folders — IT Glue's Documents API marks document_folder_id as not permitted " +
+          "on PUT/PATCH — and it does not change the document body. Use update_document_section / " +
+          "create_document_section for content, then publish_document.",
+        annotations: {
+          title: "Update document",
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            document_id: {
+              description: "The document ID to rename. A numeric string is accepted.",
+              anyOf: [
+                { type: "integer", minimum: 1 },
+                { type: "string", pattern: "^[1-9][0-9]*$" },
+              ],
+            },
+            name: {
+              type: "string",
+              description: "New document name/title",
+            },
+          },
+          required: ["document_id", "name"],
+        },
+      },
+      {
+        name: "delete_document",
+        description:
+          "⚠ DESTRUCTIVE — IRREVERSIBLE. Permanently deletes an IT Glue document, including all of " +
+          "its sections. This action cannot be undone — prefer archive_document if the document " +
+          "may be needed again. Confirm with the user before invoking.",
+        annotations: {
+          title: "Delete document (irreversible)",
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            document_id: {
+              description: "The document ID to delete. A numeric string is accepted.",
+              anyOf: [
+                { type: "integer", minimum: 1 },
+                { type: "string", pattern: "^[1-9][0-9]*$" },
+              ],
+            },
+          },
+          required: ["document_id"],
         },
       },
       // Document Sections
@@ -1513,6 +1830,63 @@ export function createMcpServer(credentialOverrides?: GatewayCredentials): Serve
         },
       },
       {
+        name: "create_attachment",
+        description:
+          "Attach a file to an IT Glue record, and the only supported way to get a picture into a " +
+          "document body: upload here, then reference the returned downloadUrl from an <img src>. " +
+          "Pass the file as base64 with no data: prefix.",
+        annotations: {
+          title: "Create attachment",
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            resource_type: {
+              type: "string",
+              enum: ATTACHABLE_RESOURCE_TYPES,
+              description: "The kind of record to attach the file to",
+            },
+            resource_id: {
+              type: "number",
+              description: "ID of the record to attach the file to",
+            },
+            file_name: {
+              type: "string",
+              description: "File name including extension, e.g. 'network-diagram.png'",
+            },
+            content: {
+              type: "string",
+              description:
+                "Base64-encoded file contents. Raw base64 only - strip any 'data:...;base64,' prefix first.",
+            },
+          },
+          required: ["resource_type", "resource_id", "file_name", "content"],
+        },
+      },
+      {
+        name: "list_attachments",
+        description: "List the files attached to an IT Glue record, with their download URLs.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            resource_type: {
+              type: "string",
+              enum: ATTACHABLE_RESOURCE_TYPES,
+              description: "The kind of record to list attachments for",
+            },
+            resource_id: {
+              type: "number",
+              description: "ID of the record to list attachments for",
+            },
+          },
+          required: ["resource_type", "resource_id"],
+        },
+      },
+      {
         name: "publish_document",
         description: "Publish an IT Glue document to make section changes visible. Always call this after creating, updating, or deleting sections.",
         inputSchema: {
@@ -1572,6 +1946,58 @@ export function createMcpServer(credentialOverrides?: GatewayCredentials): Serve
             },
           },
           required: ["document_id"],
+        },
+      },
+      {
+        name: "archive_configuration",
+        description:
+          "⚠ HIGH-IMPACT. Archives an IT Glue configuration (soft delete — hides it from normal " +
+          "views but keeps it recoverable). Use unarchive_configuration to restore. " +
+          "Configurations synced from a PSA or RMM integration (psaIntegration: enabled / " +
+          "syncActive: true on the record) may be restored or updated by the next sync, so tidy " +
+          "up the source system (Autotask / Datto RMM) first. Confirm with the user before invoking.",
+        annotations: {
+          title: "Archive configuration (reversible)",
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            configuration_id: {
+              type: "number",
+              description: "The configuration ID to archive",
+            },
+          },
+          required: ["configuration_id"],
+        },
+      },
+      {
+        name: "unarchive_configuration",
+        description:
+          "⚠ HIGH-IMPACT. Restores a previously archived IT Glue configuration so it appears in " +
+          "normal views again. This makes the configuration visible to all users. " +
+          "Configurations synced from a PSA or RMM integration (psaIntegration: enabled / " +
+          "syncActive: true on the record) may be restored or updated by the next sync, so tidy " +
+          "up the source system (Autotask / Datto RMM) first. Confirm with the user before invoking.",
+        annotations: {
+          title: "Unarchive configuration (reversible)",
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            configuration_id: {
+              type: "number",
+              description: "The configuration ID to unarchive",
+            },
+          },
+          required: ["configuration_id"],
         },
       },
       // Flexible Assets
@@ -1695,6 +2121,14 @@ let sessionJwt: string | undefined;
 
 // Handle tool calls
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  // Every case below returns from deep inside a switch, at very different
+  // points in the credential/elicitation setup — there is no single `return`
+  // at the end of this function to hook into. Running the whole handler as
+  // an IIFE and post-processing its settled result here instead gives
+  // untrusted-content marking one seam to wire into (see
+  // applyUntrustedContentMarkers / utils/untrusted-content.ts) without
+  // touching any individual case.
+  const result = await (async (): Promise<CallToolResult> => {
   const { name, arguments: args } = request.params;
   const credentials = credentialOverrides
     ? sanitizeCredentials(credentialOverrides)
@@ -1782,19 +2216,39 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         if (Object.keys(filter).length > 0) params.filter = filter;
         if (args?.sort) params.sort = args.sort;
-        params.page = {
+        const page = {
           size: (args?.page_size as number) || 50,
           number: (args?.page_number as number) || 1,
         };
+        params.page = page;
 
-        const result = await client.request("/organizations", params);
+        let result = await client.request("/organizations", params);
+        let note: string | null = null;
+
+        // IT Glue's filter[name] matches organizations exactly, not
+        // partially. The query above is the cheap, correct path whenever the
+        // caller already has the exact name; only when it comes back empty
+        // do we fall back to a broader, unfiltered listing matched
+        // client-side as a substring (see searchByNameWithFallback).
+        if (orgName && result.data.length === 0) {
+          const { name: _droppedNameFilter, ...otherFilters } = filter;
+          const fallback = await searchByNameWithFallback(
+            (fallbackPage) =>
+              client.request<unknown>("/organizations", {
+                ...(Object.keys(otherFilters).length > 0 ? { filter: otherFilters } : {}),
+                ...(args?.sort ? { sort: args.sort } : {}),
+                page: fallbackPage,
+              }),
+            orgName,
+            page
+          );
+          result = { data: fallback.data, meta: fallback.meta };
+          note = nameFallbackNote("organizations", orgName, fallback.capped);
+        }
+
+        const text = [note, JSON.stringify(result, null, 2)].filter(Boolean).join("\n\n");
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
+          content: [{ type: "text", text }],
         };
       }
 
@@ -2137,18 +2591,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
 
+        const docName = args?.name as string | undefined;
         const params: Record<string, unknown> = {};
         const filter: Record<string, unknown> = {};
 
-        if (args?.name) filter.name = args.name;
+        if (docName) filter.name = docName;
         if (args?.document_folder_id) filter.documentFolderId = args.document_folder_id;
 
         if (Object.keys(filter).length > 0) params.filter = filter;
         if (args?.sort) params.sort = args.sort;
-        params.page = {
+        const page = {
           size: (args?.page_size as number) || 50,
           number: (args?.page_number as number) || 1,
         };
+        params.page = page;
 
         try {
           let result: { data: unknown[]; meta: PaginationMeta };
@@ -2180,12 +2636,95 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 : folderedDocumentsIncludedNote();
           }
 
+          // IT Glue's filter[name] matches documents exactly, not partially.
+          // The query above is the cheap, correct path whenever the caller
+          // already has the exact name; only when it comes back empty do we
+          // fall back to a broader listing matched client-side as a
+          // substring (see searchByNameWithFallback). It also runs when IT
+          // Glue ignored the filter: with filter[document_folder_id]=null it
+          // returns every document regardless of filter[name], which used to
+          // be passed back as if it were the search result.
+          //
+          // The choice between IT Glue's own paging and the fallback's paging
+          // is made from PAGE 1 for every page of the same search, so paging
+          // through results never mixes the two (a later unfiltered vendor page
+          // can happen to contain only matches, which would otherwise switch
+          // domains mid-search and repeat or skip documents). Page 1 decides
+          // from its own response (one request for an honoured exact match);
+          // a later page fetches page 1 once more. "Honoured" means every name
+          // EQUALS the filter (an exact match is all IT Glue returns when it
+          // applies it), and a non-equal name on either page means ignored, so
+          // a known non-matching document is never passed through.
+          let nameNote: string | null = null;
+          let useNameFallback = false;
+          if (docName) {
+            let decider = result.data;
+            let requestedPageIgnored = false;
+            if (page.number > 1) {
+              requestedPageIgnored = nameFilterWasIgnored(result.data, docName);
+              const probeParams = { ...params, page: { size: page.size, number: 1 } };
+              const probe = args?.document_folder_id
+                ? await client.request<unknown>(
+                    `/organizations/${args.organization_id}/relationships/documents`,
+                    probeParams
+                  )
+                : (await requestDocumentsWithFolderDefault(
+                    client,
+                    args.organization_id as number | string,
+                    probeParams
+                  )).result;
+              decider = probe.data;
+            }
+            useNameFallback =
+              decider.length === 0 || nameFilterWasIgnored(decider, docName) || requestedPageIgnored;
+          }
+          if (useNameFallback && docName) {
+            // Each fallback page re-negotiates the folder filter independently
+            // (see requestDocumentsWithFolderDefault) — capture every page's
+            // attempt so the scope note below describes what actually
+            // produced `result`, not the (now-discarded) primary attempt.
+            const fallbackAttempts: DocumentSearchAttempt[] = [];
+            const fallback = await searchByNameWithFallback(
+              (fallbackPage) =>
+                args?.document_folder_id
+                  ? client.request<unknown>(
+                      `/organizations/${args.organization_id}/relationships/documents`,
+                      {
+                        filter: { documentFolderId: args.document_folder_id },
+                        ...(args?.sort ? { sort: args.sort } : {}),
+                        page: fallbackPage,
+                      }
+                    )
+                  : requestDocumentsWithFolderDefault(
+                      client,
+                      args.organization_id as number | string,
+                      { ...(args?.sort ? { sort: args.sort } : {}), page: fallbackPage }
+                    ).then((attempted) => {
+                      fallbackAttempts.push(attempted.attempt);
+                      return attempted.result;
+                    }),
+              docName,
+              page
+            );
+            result = { data: fallback.data, meta: fallback.meta };
+            nameNote = nameFallbackNote("documents", docName, fallback.capped);
+
+            if (!args?.document_folder_id) {
+              note = fallbackAttempts.includes("unfiltered")
+                ? rootLevelDocumentsNote({
+                    folderFiltered: false,
+                    haveJwt: Boolean(sessionJwt ?? credentials.jwt),
+                  })
+                : folderedDocumentsIncludedNote();
+            }
+          }
+
           // Drop each document's full body — search_documents is a list tool,
           // and IT Glue's list endpoint inlines the entire sectioned body per
           // document, which can balloon the response past the client's limit
           // (issue #55). Bodies stay available via get_document.
           const trimmed = { ...result, data: stripDocumentBodies(result.data) };
-          const text = [documentBodyOmittedNote(), note, JSON.stringify(trimmed, null, 2)]
+          const text = [documentBodyOmittedNote(), nameNote, note, JSON.stringify(trimmed, null, 2)]
             .filter(Boolean)
             .join("\n\n");
           return {
@@ -2207,25 +2746,53 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "get_document": {
-        if (!args?.organization_id || !args?.id) {
+        // organization_id is optional: IT Glue serves the same document
+        // (sections, organization-id and organization-name included) at
+        // GET /documents/:id, and only the nested route needs the organization.
+        // Both IDs go into the URL path, so each must be a positive integer.
+        const documentId = positiveInteger(args?.id);
+        if (documentId === undefined) {
           return {
-            content: [{ type: "text", text: "Error: organization_id and id are required" }],
+            content: [{ type: "text", text: "Error: id is required and must be a positive integer" }],
             isError: true,
           };
         }
-        const doc = await client.get<Record<string, unknown>>(
-          `/organizations/${args.organization_id}/relationships/documents/${args.id}`
-        );
+        let docPath = `/documents/${documentId}`;
+        if (args?.organization_id !== undefined && args?.organization_id !== null) {
+          const organizationId = positiveInteger(args.organization_id);
+          if (organizationId === undefined) {
+            return {
+              content: [{ type: "text", text: "Error: organization_id must be a positive integer when given" }],
+              isError: true,
+            };
+          }
+          docPath = `/organizations/${organizationId}/relationships${docPath}`;
+        }
+        const doc = await client.get<Record<string, unknown>>(docPath);
         const payload: Record<string, unknown> = { ...doc };
+
+        // The model-facing text carries the document record itself: clients
+        // such as Claude read `content`, not `structuredContent`, so a
+        // title-only summary left them without the document. It is built
+        // before _card is attached, which is a UI-only preview of the same
+        // sections. When IT Glue doesn't embed the body, say where it is.
+        const docName =
+          typeof payload.name === "string" ? payload.name : `document ${documentId}`;
+        const sectionsHint = Array.isArray(payload.content)
+          ? ""
+          : "\nThe body isn't embedded in this record; call list_document_sections to read it.";
+        const text =
+          `Retrieved document "${docName}".${sectionsHint}\n\n` + JSON.stringify(payload, null, 2);
 
         // MCP Apps: attach the normalized card payload the ui:// document
         // card renders from. Best-effort — a null card just means no UI
-        // surface, and the model-visible payload is otherwise unchanged.
+        // surface. structuredContent (SEP-1865) carries the payload with _card.
         const card = await buildDocumentCard(payload, client);
         if (card) payload._card = card;
 
         return {
-          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+          content: [{ type: "text", text }],
+          structuredContent: payload,
         };
       }
 
@@ -2429,6 +2996,55 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "update_document": {
+        const documentId = positiveInteger(args?.document_id);
+        if (documentId === undefined) {
+          return {
+            content: [{ type: "text", text: "Error: document_id is required and must be a positive integer" }],
+            isError: true,
+          };
+        }
+        const name = args?.name;
+        if (typeof name !== "string" || name.trim() === "") {
+          return {
+            content: [{ type: "text", text: "Error: name must be a non-empty string" }],
+            isError: true,
+          };
+        }
+        // Name only. IT Glue's developer docs (api.itglue.com/developer, checked
+        // 2026-10-07) list attributes[document_folder_id] as "Not permitted in
+        // PUT/PATCH, optional in POST" on the document update params, including
+        // the bulk PATCH /documents form. A folder id supplied by the caller is
+        // ignored so a combined rename-and-move cannot fail the whole request.
+        const updatedDoc = await client.patch(`/documents/${documentId}`, {
+          data: {
+            type: "documents",
+            attributes: { name },
+          },
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(updatedDoc, null, 2) }],
+        };
+      }
+
+      case "delete_document": {
+        const documentId = positiveInteger(args?.document_id);
+        if (documentId === undefined) {
+          return {
+            content: [{ type: "text", text: "Error: document_id is required and must be a positive integer" }],
+            isError: true,
+          };
+        }
+        // IT Glue only exposes bulk destroy for documents: DELETE /documents
+        // with the ids in a JSON:API body. There is no DELETE /documents/:id.
+        await client.delete("/documents", {
+          data: [{ type: "documents", attributes: { id: documentId } }],
+        });
+        return {
+          content: [{ type: "text", text: `Document ${documentId} deleted successfully` }],
+        };
+      }
+
       // Document Sections
       case "list_document_sections": {
         if (!args?.document_id) {
@@ -2524,6 +3140,74 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "create_attachment": {
+        if (!args?.resource_type || !args?.resource_id || !args?.file_name || !args?.content) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Error: resource_type, resource_id, file_name, and content are required",
+              },
+            ],
+            isError: true,
+          };
+        }
+        if (!ATTACHABLE_RESOURCE_TYPES.includes(args.resource_type as typeof ATTACHABLE_RESOURCE_TYPES[number])) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: resource_type must be one of ${ATTACHABLE_RESOURCE_TYPES.join(", ")}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        const attachment = await client.post(
+          `/${args.resource_type}/${args.resource_id}/relationships/attachments`,
+          {
+            data: {
+              type: "attachments",
+              attributes: {
+                attachment: {
+                  content: stripDataUriPrefix(args.content as string),
+                  file_name: args.file_name,
+                },
+              },
+            },
+          }
+        );
+        return {
+          content: [{ type: "text", text: JSON.stringify(attachment, null, 2) }],
+        };
+      }
+
+      case "list_attachments": {
+        if (!args?.resource_type || !args?.resource_id) {
+          return {
+            content: [{ type: "text", text: "Error: resource_type and resource_id are required" }],
+            isError: true,
+          };
+        }
+        if (!ATTACHABLE_RESOURCE_TYPES.includes(args.resource_type as typeof ATTACHABLE_RESOURCE_TYPES[number])) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: resource_type must be one of ${ATTACHABLE_RESOURCE_TYPES.join(", ")}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        const attachments = await client.get(
+          `/${args.resource_type}/${args.resource_id}/relationships/attachments`
+        );
+        return {
+          content: [{ type: "text", text: JSON.stringify(attachments, null, 2) }],
+        };
+      }
+
       case "publish_document": {
         if (!args?.document_id) {
           return {
@@ -2553,6 +3237,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const result = await client.patch(`/documents/${args.document_id}`, {
           data: {
             type: "documents",
+            attributes: { archived },
+          },
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      }
+
+      case "archive_configuration":
+      case "unarchive_configuration": {
+        if (!args?.configuration_id) {
+          return {
+            content: [{ type: "text", text: "Error: configuration_id is required" }],
+            isError: true,
+          };
+        }
+        // IT Glue toggles archive state via PATCH /configurations/:id with the
+        // standard JSON:API document resource shape. There is no dedicated
+        // /archive sub-endpoint — only the `archived` boolean attribute.
+        const archived = name === "archive_configuration";
+        const result = await client.patch(`/configurations/${args.configuration_id}`, {
+          data: {
+            type: "configurations",
             attributes: { archived },
           },
         });
@@ -2714,6 +3421,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       isError: true,
     };
   }
+  })();
+
+  return applyUntrustedContentMarkers(request.params.name, result);
 });
 
   return server;
