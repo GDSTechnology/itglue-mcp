@@ -1,7 +1,58 @@
 ## [Unreleased]
 
+### Changed
+
+- **Docker image now runs on Node.js 26 (`node:26-alpine`); Node.js 22 is the minimum.** Node.js 20 reached end of life on 2026-04-30. This releases the Node 26 base image bump merged in #136.
+
+- **`get_document` no longer needs `organization_id`.** Without it the document is read with
+  IT Glue's `GET /documents/:id`, which returns the same fields as the nested route (name,
+  `organizationId` and `organizationName`, folder, sections and published dates), so a caller
+  that has only a document ID can show what it is and whose it is. With `organization_id` the
+  nested `/organizations/:organization_id/relationships/documents/:id` route is still used.
+  Both IDs must be positive integers; anything else is refused before a request is sent.
+
+### Fixed
+
+- **`get_document` showed the assistant only the document's title.** Since the SEP-1865
+  content/structuredContent split, its text content was `Retrieved document "<name>".` and the
+  document itself sat only in `structuredContent`, which assistants such as Claude don't read. This
+  is the same failure WYREAI-527 fixed for `autotask_get_ticket_details`.
+  - The text now has that summary line followed by the document record as JSON. The UI-only
+    `_card` is left out: its sections are a preview of the same body.
+  - When IT Glue doesn't embed the body, the text says to call `list_document_sections`.
+  - Because the body is back in the text, the untrusted-content boundary wraps it again; it had been
+    wrapping only the title.
+  - `structuredContent` and the card are unchanged.
+
+- **The HTTP transport no longer exits on a malformed request (WYREAI-741).** The request
+  target was parsed against the client-supplied `Host` header, and a value that does not parse
+  (or a target such as `//`) threw inside the request listener before authentication. The
+  target is now parsed against a fixed base, so `Host` is no longer consulted, and a target
+  that still cannot be parsed gets a `400` JSON response while the server keeps running.
+
+- **`search_documents` returned every document for a name search.** With the folder-inclusive
+  listing (`filter[document_folder_id]=null`), IT Glue ignores `filter[name]` and returns every
+  document in the organization. The handler only fell back to its client-side "contains"
+  match when the response was empty, so the whole unfiltered list was returned as the search
+  result. It now also falls back when any returned document name does not contain the requested
+  name (`nameFilterWasIgnored`). An honoured exact match still returns without a second request.
+  The choice between IT Glue's paging and the fallback's paging is made from page 1 for every
+  page of a search, so paging never mixes the two (a later page fetches page 1 once more to decide).
+
+- **Rate-limited requests are retried once and say how long to wait.** A read (GET, HEAD or
+  OPTIONS) that gets HTTP 429, or a 503 with `Retry-After`, is retried once when IT Glue sends a
+  `Retry-After` of at most 10 s, after waiting that long. With no `Retry-After`, or a longer one,
+  the error is returned at once (no invented backoff). A 429 error keeps the
+  `IT Glue API error (429)` prefix and says `Try again in N s.` (60 s when IT Glue gives no
+  `Retry-After`), and `ITGlueRateLimitError.retryAfterSeconds` holds the same N (at least 1).
+  A 503 that carries `Retry-After` keeps it in the error (`IT Glue API error (503): Try again
+  in N s.`). Writes (POST, PATCH, DELETE) are never replayed, because IT Glue does not document
+  that a rate-limited or unavailable write had no effect: they fail at once with the wait in the
+  error. Every attempt now has its own 60 s timeout (requests previously had none).
+
 ### Security
 
+- Upgrade busybox in the container image to 1.38.0-r13 or later (`apk upgrade --no-cache busybox busybox-binsh` in the runtime stage). This clears CVE-2026-124747 (high), CVE-2026-38753 and CVE-2026-38755 (medium), and CVE-2025-60876 (low), which the `node:26-alpine` base still ships as busybox 1.38.0-r9.
 - **Cross-tenant elicitation/confirmation misroute (gateway mode).** The
   "server reference" used by elicitation helpers (`src/utils/elicitation.ts`
   — `elicitSelection` / `elicitText` / `elicitConfirmation`) was stored in a
@@ -53,6 +104,55 @@
     (`expected 'tenant-B' to be 'tenant-A'`) against a reinstated
     module-singleton implementation, and to pass against the ALS-based fix.
 
+- **Cross-tenant credential leakage (gateway mode) is now pinned shut by a
+  regression test.** The leak itself was real in this server and was fixed in
+  `889c6dd`, first released in v1.5.4: in gateway mode
+  (`AUTH_MODE=gateway`) the Node HTTP entrypoint carried each request's
+  credentials by *mutating `process.env`* —
+  `process.env.ITGLUE_API_KEY = <X-ITGlue-API-Key header>`, plus
+  `ITGLUE_BASE_URL` and `ITGLUE_REGION` — and then called `createMcpServer()`,
+  whose `CallToolRequestSchema` handler resolved credentials via
+  `getCredentialsFromEnv()`. `process.env` is process-global and a Node HTTP
+  server interleaves concurrent requests, so two MSP customers hitting the same
+  container could race through that global: tenant B's headers overwrote the
+  environment while tenant A's request was still in flight, and A's tool call
+  then authenticated — and returned data — against **B's IT Glue tenant**. The
+  region and base URL leaked with the key, so a misrouted call could also cross
+  a data-residency boundary (a US tenant's query issued against
+  `api.eu.itglue.com`). The fix passed credentials as an argument —
+  `createMcpServer(credentialOverrides)` — captured in that per-request server
+  instance's closure, with no shared mutable credential state.
+  - **What changed now:** that fix shipped without a test, so nothing stopped a
+    later refactor from reintroducing it. `src/__tests__/credential-isolation.test.ts`
+    adds three regression tests that force a deterministic hostile interleave
+    (a manually-resolved gate promise, not a timing stagger) in which one
+    tenant's entire request runs to completion inside another tenant's `await`
+    gap, and assert **by value** which credential went out on which outbound
+    request, with explicit negative cross-checks against both the other
+    tenant's credential and an ambient `process.env` value. Coverage: API key
+    and region isolation under a forced interleave; JWT isolation (the JWT is
+    the higher-privilege credential — it overrides the API key in
+    `authHeaders`, so a JWT crossing tenants is the worst version of this bug);
+    and per-instance credential resolution across three servers built up front
+    and invoked out of construction order.
+  - **Verified to fail against the bug, not merely to pass against the fix.**
+    With the pre-`889c6dd` shape reinstated (handler resolving
+    `getCredentialsFromEnv()` instead of the passed credentials), all three
+    fail with the exact leak signature —
+    `expected 'env-fallback-key' to be 'tenant-a-key'`. Independently, hoisting
+    the `sessionJwt` slot out of the `createMcpServer` closure to module scope
+    (the other way this bug can return, since that slot is mutated by the JWT
+    elicitation path) fails the JWT test with two outbound requests carrying a
+    JWT where only one tenant supplied one. Both mutations were reverted; the
+    suite is green.
+  - Reported and fixed independently by @KameronTT and @DDePuy2015 in their
+    forks of itglue-mcp. Their forks each found this leakage class on their
+    own; that is what prompted this audit, which confirmed the fix was already
+    present here but untested, and which produced the `page[size]` clamp below.
+    The same pass documented the already-merged `create_document_image` removal
+    (#99, contributed by @granthartley-brown), which had landed without a
+    changelog entry despite being a breaking change for callers.
+
 ### Changed
 
 - **API-key-first document folder access (JWT now an optional fallback):**
@@ -85,6 +185,15 @@
 
 ### Added
 
+- **`update_document` and `delete_document`.** `update_document` renames a
+  document with `PATCH /documents/:id` (name only). IT Glue's developer docs
+  mark `document_folder_id` as not permitted on PUT/PATCH, so this tool does
+  not move documents between folders or to the organization root.
+  `delete_document` permanently deletes a document and its sections through
+  the bulk-destroy endpoint `DELETE /documents` (JSON:API body; there is no
+  `DELETE /documents/:id`). `ITGlueClient.delete` accepts an optional JSON:API
+  body for that bulk-destroy shape. Prefer `archive_document` when the
+  document may be needed again.
 - **Interactive document card via MCP Apps (SEP-1865).** `get_document` results now
   render as an interactive card in MCP Apps hosts (Claude Desktop/web, and other
   hosts advertising the `io.modelcontextprotocol/ui` extension), instead of a wall
@@ -123,7 +232,45 @@
   filters by name, city, region, or country; the write tools accept the full
   address/phone field set. API-key scope is sufficient — no JWT required.
 
+### Removed
+
+- **BREAKING: the `create_document_image` tool is gone.** It shipped in
+  [#97](https://github.com/wyre-technology/itglue-mcp/pull/97) wrapping
+  `POST /documents/{id}/relationships/document_images`. That path was inferred
+  rather than confirmed and returns 404 against the public IT Glue API, so the
+  tool could never have succeeded — every call failed. It was removed in
+  [#99](https://github.com/wyre-technology/itglue-mcp/pull/99) rather than left
+  advertised in `tools/list` as a tool that always errors. **If you call
+  `create_document_image`, that call now returns
+  `Unknown tool: create_document_image` instead of a 404.** There is no replacement: document images are a real IT Glue
+  resource (the web editor creates them, storing a relative
+  `/{org_id}/docs/{doc_id}/images/{image_id}` path in the section HTML that the
+  renderer swaps for a signed S3 URL on read), but the editor appears to use an
+  internal endpoint — no route on the documented public API creates one. Use
+  `create_attachment` for file attachments, or reference externally-hosted
+  images by absolute URL in document section HTML.
+
 ### Fixed
+
+- **`search_organizations` and `search_documents` silently required an exact
+  organization/document name.** IT Glue's `filter[name]` matches these two
+  resources EXACTLY, not partially — unlike `search_configurations`,
+  `search_locations` and `search_passwords`, whose `filter[name]` genuinely
+  does a case-insensitive contains match. A caller searching for "Acme" got
+  nothing back unless it supplied the organization's or document's full
+  stored name, even though both tools' own descriptions promised a "partial
+  match". Both handlers still send the cheap exact-match query first — the
+  fast, correct answer whenever the caller already has the exact name — and
+  only fall back when that comes back empty, walking a broader listing without
+  the exact-name filter and matching `name` client-side as a case-insensitive
+  substring (`searchByNameWithFallback()`), capped at 5 pages of 1,000 records
+  so a name that matches nothing doesn't walk an entire multi-thousand-record
+  account. The result carries a note whenever this fallback path was used
+  (and whether it was capped). For `search_documents`, the existing
+  folder-scope note (root-level vs folder-inclusive) is now derived from
+  whichever attempt actually produced the fallback's data rather than the
+  primary (empty) request's attempt, so it can no longer describe a folder
+  scope the returned documents don't actually have.
 
 - **`search_passwords` could hand back plaintext secrets.** The handler asks IT
   Glue not to send them (`show_password=false`), but that is a request, not a
@@ -251,6 +398,29 @@
   packages) without a 401 from `npm.pkg.github.com`. Note: unlike the other Wyre
   MCP servers, this one has no private runtime SDK dependency, so the one-click
   deploy buttons were never affected by the build-time 401.
+- **An over-large `page_size` failed the whole call instead of being clamped.**
+  Every paginated tool advertises "max 1000" in its input schema, but a schema
+  description is a hint, not a constraint — nothing stopped a model from asking
+  for `page_size: 5000`, which went out as `page[size]=5000` and was rejected by
+  IT Glue, so the caller got an opaque API error rather than a large page.
+  `page[size]` is now clamped by `clampPageSize()` at the single point where it
+  is serialised onto the query string (`ITGlueClient.request`), so no call site
+  can bypass it — including `create_document`'s folder picker, which hard-codes
+  1000. Values above `MAX_PAGE_SIZE` (1000) clamp down to it and fractional
+  values floor to an integer; values that are not a usable page size (0,
+  negative, `NaN`, `Infinity`, non-numeric, absent) now omit the parameter
+  entirely so IT Glue applies its own default. The previous truthiness check
+  (`if (pageObj.size)`) already dropped `0` and `NaN`, but forwarded negatives,
+  `Infinity`, non-numeric values, and fractional sizes verbatim. `clampPageSize`
+  and `MAX_PAGE_SIZE` are exported for callers that want the same bound.
+- **`list_document_folders`' undocumented second lookup path is now labelled as
+  a probe.** The fallback to a top-level `GET /document_folders` is not a
+  documented route — the developer docs describe the nested
+  `/organizations/:id/relationships/document_folders` routes and a top-level
+  bulk `PATCH`, but no top-level GET index. It is attempted only after the
+  documented route 404s, and any 401/403/404 from it returns `null` so the
+  caller falls through to the honest JWT-fallback message rather than surfacing
+  an API error. Comment only; no behaviour change.
 
 ## [1.5.3](https://github.com/wyre-technology/itglue-mcp/compare/v1.5.2...v1.5.3) (2026-04-07)
 
