@@ -1,10 +1,10 @@
 /**
- * HTTP transport fail-closed auth (CWE-306).
+ * HTTP transport conditional S2S auth (GDS fork; see CHANGELOG.GDS.md).
  *
- * Startup requires a real CONDUIT_S2S_SECRET. Empty and known placeholders
- * refuse to listen. MCP_ALLOW_INSECURE_DEV=1 is the empty-secret bypass: it
- * binds 127.0.0.1 and refuses a non-loopback MCP_HTTP_HOST.
- * /mcp rejects a missing or invalid X-Gateway-S2S header.
+ * A set CONDUIT_S2S_SECRET is enforced as upstream: known placeholders refuse
+ * to listen and /mcp rejects a missing or invalid X-Gateway-S2S header.
+ * An empty secret starts in GDS compatibility mode: one warning, no S2S check,
+ * MCP_HTTP_HOST honored.
  * AUTH_MODE=gateway rejects requests that omit vendor credential headers
  * and must not fall back to ITGLUE_* in process.env.
  */
@@ -23,7 +23,6 @@ const HEADER_API_KEY = "header-api-key-ITG.do-not-log";
 
 const ENV_KEYS = [
   "CONDUIT_S2S_SECRET",
-  "MCP_ALLOW_INSECURE_DEV",
   "MCP_HTTP_PORT",
   "MCP_HTTP_HOST",
   "AUTH_MODE",
@@ -167,7 +166,6 @@ beforeEach(() => {
   process.env.MCP_HTTP_PORT = "0";
   process.env.MCP_HTTP_HOST = "127.0.0.1";
   delete process.env.CONDUIT_S2S_SECRET;
-  delete process.env.MCP_ALLOW_INSECURE_DEV;
   delete process.env.AUTH_MODE;
   delete process.env.ITGLUE_API_KEY;
   delete process.env.ITGLUE_JWT;
@@ -189,31 +187,60 @@ afterEach(async () => {
 });
 
 describe("HTTP startup", () => {
-  it("refuses to start when CONDUIT_S2S_SECRET is empty", async () => {
+  it("starts without CONDUIT_S2S_SECRET, logs one warning and does not exit", async () => {
     const logs = captureStderr();
     const exit = exitSpy();
 
     try {
-      await expect(startHttpTransport()).rejects.toThrow("process.exit:1");
-      expect(exit).toHaveBeenCalledWith(1);
+      const server = await listen();
+      expect(exit).not.toHaveBeenCalled();
+      expect(server.address).toBe("127.0.0.1");
       const text = logs.text();
-      expect(text).toContain("Refusing to start HTTP transport");
-      expect(text).toContain("CONDUIT_S2S_SECRET is empty");
+      expect(text.match(/CONDUIT_S2S_SECRET is not set/g)).toHaveLength(1);
+      expect(text).toContain("X-Gateway-S2S is NOT checked");
       expect(text).not.toContain(S2S_SECRET);
     } finally {
       logs.restore();
     }
   });
 
-  it("refuses to start when CONDUIT_S2S_SECRET is whitespace", async () => {
+  it("treats a whitespace CONDUIT_S2S_SECRET like an unset one", async () => {
     process.env.CONDUIT_S2S_SECRET = "   ";
     const logs = captureStderr();
-    const exit = exitSpy();
 
     try {
-      await expect(startHttpTransport()).rejects.toThrow("process.exit:1");
-      expect(exit).toHaveBeenCalledWith(1);
-      expect(logs.text()).toContain("CONDUIT_S2S_SECRET is empty");
+      await listen();
+      expect(logs.text()).toContain("CONDUIT_S2S_SECRET is not set");
+    } finally {
+      logs.restore();
+    }
+  });
+
+  it("honors MCP_HTTP_HOST=0.0.0.0 without the secret (kvm1 behaviour)", async () => {
+    process.env.MCP_HTTP_HOST = "0.0.0.0";
+    const logs = captureStderr();
+
+    try {
+      const server = await listen();
+      expect(server.address).toBe("0.0.0.0");
+    } finally {
+      logs.restore();
+    }
+  });
+
+  it("serves an unsigned /mcp tools/list when no secret is set", async () => {
+    const logs = captureStderr();
+
+    try {
+      const server = await listen();
+      const res = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "POST",
+        headers: mcpHeaders(),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).toContain("\"tools\"");
     } finally {
       logs.restore();
     }
@@ -223,7 +250,6 @@ describe("HTTP startup", () => {
     "refuses to start when CONDUIT_S2S_SECRET is the placeholder %s",
     async (placeholder) => {
       process.env.CONDUIT_S2S_SECRET = placeholder;
-      process.env.MCP_ALLOW_INSECURE_DEV = "1";
       const logs = captureStderr();
       const exit = exitSpy();
 
@@ -236,83 +262,6 @@ describe("HTTP startup", () => {
         expect(text).not.toContain(`=${placeholder}`);
         expect(text).not.toContain(`"${placeholder}"`);
         expect(text).not.toContain("SECURITY WARNING");
-      } finally {
-        logs.restore();
-      }
-    },
-  );
-
-  it("still refuses when MCP_ALLOW_INSECURE_DEV is not exactly 1", async () => {
-    process.env.MCP_ALLOW_INSECURE_DEV = "true";
-    const logs = captureStderr();
-    const exit = exitSpy();
-
-    try {
-      await expect(startHttpTransport()).rejects.toThrow("process.exit:1");
-      expect(exit).toHaveBeenCalledWith(1);
-      expect(logs.text()).toContain("Refusing to start HTTP transport");
-      expect(logs.text()).toContain("CONDUIT_S2S_SECRET is empty");
-    } finally {
-      logs.restore();
-    }
-  });
-
-  it("allows startup with a warning when MCP_ALLOW_INSECURE_DEV=1 and binds 127.0.0.1", async () => {
-    process.env.MCP_ALLOW_INSECURE_DEV = "1";
-    delete process.env.MCP_HTTP_HOST;
-    const logs = captureStderr();
-    const exit = exitSpy();
-
-    try {
-      const server = await listen();
-      expect(exit).not.toHaveBeenCalled();
-      expect(server.address).toBe("127.0.0.1");
-      const text = logs.text();
-      expect(text).toContain("SECURITY WARNING");
-      expect(text).toContain("CONDUIT_S2S_SECRET is empty");
-      expect(text).toContain("MCP_ALLOW_INSECURE_DEV=1");
-      expect(text).toContain("127.0.0.1");
-      expect(text).toContain("DISABLED");
-      expect(text).not.toContain(S2S_SECRET);
-    } finally {
-      logs.restore();
-    }
-  });
-
-  it("forces 127.0.0.1 when the dev bypass host is loopback", async () => {
-    process.env.MCP_ALLOW_INSECURE_DEV = "1";
-    process.env.MCP_HTTP_HOST = "localhost";
-    const logs = captureStderr();
-
-    try {
-      const server = await listen();
-      expect(server.address).toBe("127.0.0.1");
-      expect(logs.text()).toContain("SECURITY WARNING");
-      expect(logs.text()).toContain("127.0.0.1");
-    } finally {
-      logs.restore();
-    }
-  });
-
-  it.each(["0.0.0.0", "10.1.2.3"])(
-    "refuses the dev bypass when MCP_HTTP_HOST is %s",
-    async (host) => {
-      process.env.MCP_ALLOW_INSECURE_DEV = "1";
-      process.env.MCP_HTTP_HOST = host;
-      const logs = captureStderr();
-      const exit = exitSpy();
-
-      try {
-        await expect(startHttpTransport()).rejects.toThrow("process.exit:1");
-        expect(exit).toHaveBeenCalledWith(1);
-        const text = logs.text();
-        expect(text).toContain("Refusing to start HTTP transport");
-        expect(text).toContain("MCP_ALLOW_INSECURE_DEV");
-        expect(text).toContain("127.0.0.1");
-        expect(text).toContain(`MCP_HTTP_HOST=${host}`);
-        expect(text).toContain("not loopback");
-        expect(text).not.toContain("SECURITY WARNING");
-        expect(text).not.toContain(S2S_SECRET);
       } finally {
         logs.restore();
       }

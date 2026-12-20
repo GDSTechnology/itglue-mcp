@@ -9,12 +9,14 @@
  * side-effect free and shared with the Cloudflare Workers entrypoint in
  * `worker.ts`). This file owns the Node-only transports (stdio + Node HTTP).
  *
- * HTTP transport refuses to start unless CONDUIT_S2S_SECRET is set to a real
- * secret. Known placeholders are rejected. MCP_ALLOW_INSECURE_DEV=1 is a
- * local-only escape hatch for an empty secret: it logs a warning, does not
- * enforce X-Gateway-S2S, and binds 127.0.0.1. A non-loopback MCP_HTTP_HOST
- * is refused in that mode. A configured secret honors MCP_HTTP_HOST; when
- * that variable is unset the process keeps the historical 0.0.0.0 bind.
+ * GDS fork (CHANGELOG.GDS.md): S2S enforcement is CONDITIONAL.
+ * - CONDUIT_S2S_SECRET set: enforced exactly as upstream. Known placeholders
+ *   are refused at startup, every /mcp request needs a valid X-Gateway-S2S.
+ * - CONDUIT_S2S_SECRET unset/empty: behaves like the pre-S2S image GDS runs
+ *   on kvm1, whose callers (n8n, the OpenAI tunnel-client) cannot sign
+ *   X-Gateway-S2S. No S2S check; one warning is logged at startup. The host
+ *   publishes the port on loopback only.
+ * Either way MCP_HTTP_HOST is honored; unset keeps the historical 0.0.0.0.
  * Gateway mode never falls back to ITGLUE_* env credentials.
  * /health and /healthz stay unauthenticated and do not read credentials.
  * stdio does not use S2S auth.
@@ -50,21 +52,14 @@ const KNOWN_PLACEHOLDER_SECRETS = new Set([
   "s2s-secret",
 ]);
 
-const LOOPBACK_HOST = "127.0.0.1";
-
-const MISSING_S2S_SECRET_ERROR =
-  "Refusing to start HTTP transport: CONDUIT_S2S_SECRET is empty. " +
-  "Set CONDUIT_S2S_SECRET to the gateway-provisioned secret (openssl rand -hex 32), " +
-  "or set MCP_ALLOW_INSECURE_DEV=1 for local development only.";
+const NO_S2S_SECRET_WARNING =
+  "WARNING: CONDUIT_S2S_SECRET is not set. X-Gateway-S2S is NOT checked on /mcp " +
+  "(GDS compatibility mode for callers that cannot sign it). " +
+  "Publish the port on loopback only, or set CONDUIT_S2S_SECRET to enforce gateway signing.";
 
 const PLACEHOLDER_S2S_SECRET_ERROR =
   "Refusing to start HTTP transport: CONDUIT_S2S_SECRET is a known placeholder. " +
   "Generate a secret with `openssl rand -hex 32` and set CONDUIT_S2S_SECRET to that value.";
-
-const INSECURE_DEV_WARNING =
-  "SECURITY WARNING: CONDUIT_S2S_SECRET is empty and MCP_ALLOW_INSECURE_DEV=1. " +
-  "HTTP /mcp is starting with service-to-service authentication DISABLED, bound to 127.0.0.1 only. " +
-  "Local development only; do not expose this port.";
 
 const S2S_UNAUTHORIZED = {
   error:
@@ -80,53 +75,22 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-/** 127.0.0.1, the rest of 127.0.0.0/8, localhost, and ::1. */
-function isLoopbackBindHost(host: string): boolean {
-  const normalized = host.trim().toLowerCase().replace(/^\[(.+)\]$/, "$1");
-  if (normalized === "localhost" || normalized === "::1") return true;
-  const bare = normalized.startsWith("::ffff:") ? normalized.slice("::ffff:".length) : normalized;
-  const parts = bare.split(".");
-  if (parts.length !== 4) return false;
-  if (parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return false;
-  return parts[0] === "127";
-}
-
 /**
- * Fail closed. A known placeholder is never a configured secret, including
- * when MCP_ALLOW_INSECURE_DEV=1 is also set. Empty is the only case the dev
- * flag may bypass, and that bypass does not check X-Gateway-S2S.
+ * A known placeholder is never a configured secret: refused at startup, as
+ * upstream does. Empty means GDS compatibility mode (no S2S check).
  * The secret value is never written to logs.
  */
-function resolveS2sSecret(env: NodeJS.ProcessEnv = process.env): { secret: string; insecureDev: boolean } {
+function resolveS2sSecret(env: NodeJS.ProcessEnv = process.env): string {
   const raw = (env.CONDUIT_S2S_SECRET ?? "").trim();
   if (raw && KNOWN_PLACEHOLDER_SECRETS.has(raw.toLowerCase())) {
     refuseStart(PLACEHOLDER_S2S_SECRET_ERROR);
   }
-  if (raw) return { secret: raw, insecureDev: false };
-  if (env.MCP_ALLOW_INSECURE_DEV === "1") {
-    return { secret: "", insecureDev: true };
-  }
-  refuseStart(MISSING_S2S_SECRET_ERROR);
+  return raw;
 }
 
-/**
- * No real secret: force 127.0.0.1. A non-loopback MCP_HTTP_HOST refuses to
- * start and is logged. A real secret honors MCP_HTTP_HOST; unset stays
- * 0.0.0.0 so existing container deploys keep their bind.
- */
-function resolveBindHost(insecureDev: boolean, env: NodeJS.ProcessEnv = process.env): string {
-  const configured = (env.MCP_HTTP_HOST ?? "").trim();
-  if (!insecureDev) {
-    return configured || "0.0.0.0";
-  }
-  if (configured === "" || isLoopbackBindHost(configured)) {
-    return LOOPBACK_HOST;
-  }
-  refuseStart(
-    `Refusing to start HTTP transport: MCP_ALLOW_INSECURE_DEV=1 without CONDUIT_S2S_SECRET ` +
-      `only listens on ${LOOPBACK_HOST}. MCP_HTTP_HOST=${configured} is not loopback. ` +
-      `Unset MCP_HTTP_HOST or set it to ${LOOPBACK_HOST}.`,
-  );
+/** MCP_HTTP_HOST when set; unset keeps the historical 0.0.0.0 bind. */
+function resolveBindHost(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.MCP_HTTP_HOST ?? "").trim() || "0.0.0.0";
 }
 
 // Re-export the shared factory + IT Glue client/helpers so existing consumers
@@ -185,13 +149,11 @@ async function startStdioTransport(): Promise<void> {
  * installed by `main`, not here.
  */
 export async function startHttpTransport(): Promise<HttpServer> {
-  const { secret: s2sSecret, insecureDev } = resolveS2sSecret();
+  const s2sSecret = resolveS2sSecret();
   const port = parseInt(process.env.MCP_HTTP_PORT || "8080", 10);
-  const host = resolveBindHost(insecureDev);
-  if (insecureDev) {
-    // Logged only after the loopback bind is accepted, so a refused
-    // non-loopback host does not claim the server is starting.
-    console.error(INSECURE_DEV_WARNING);
+  const host = resolveBindHost();
+  if (!s2sSecret) {
+    console.error(NO_S2S_SECRET_WARNING);
   }
   const isGatewayMode = process.env.AUTH_MODE === "gateway";
 
@@ -226,9 +188,8 @@ export async function startHttpTransport(): Promise<HttpServer> {
 
     // MCP endpoint — stateless: fresh server + transport per request
     if (url.pathname === "/mcp") {
-      // Empty s2sSecret is only reachable when MCP_ALLOW_INSECURE_DEV=1;
-      // startup refuses otherwise. A configured secret is always enforced,
-      // before any credential extraction.
+      // A configured secret is always enforced, before any credential
+      // extraction. Empty means GDS compatibility mode, warned at startup.
       if (s2sSecret && !verifyS2sHeader(headerValue(req.headers[S2S_HEADER]), s2sSecret)) {
         res.writeHead(401, { "Content-Type": "application/json" });
         res.end(JSON.stringify(S2S_UNAUTHORIZED));

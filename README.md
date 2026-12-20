@@ -1,5 +1,13 @@
 # IT Glue MCP Server
 
+> **GDS fork.** This is GDS Technology's own build of WYRE's itglue-mcp. It has no private `@wyre-*` dependency and builds from the public npm registry only. HTTP service-to-service auth is conditional: see [GDS: conditional S2S auth](#gds-conditional-s2s-auth) and [CHANGELOG.GDS.md](CHANGELOG.GDS.md). Images: `ghcr.io/gdstechnology/itglue-mcp`, built with `scripts/build-image.sh` (linux/amd64). The sections below about GitHub Packages and `ghcr.io/wyre-ai` describe upstream's published artifacts.
+
+## GDS: conditional S2S auth
+
+- **`CONDUIT_S2S_SECRET` set:** enforced exactly as upstream. Known placeholder values refuse to start, and every `/mcp` request needs a valid `X-Gateway-S2S` header.
+- **`CONDUIT_S2S_SECRET` unset or empty:** GDS compatibility mode, matching the pre-S2S image GDS runs, whose callers (n8n, the OpenAI tunnel-client) cannot sign `X-Gateway-S2S`. `/mcp` is not signature-checked and `MCP_HTTP_HOST` is honored (`0.0.0.0` is allowed). The server logs one warning at startup. **Publish the port on loopback only** (`-p 127.0.0.1:8080:8080`); that is what keeps it private.
+- `AUTH_MODE` is unchanged (image default `env`). Upstream's `MCP_ALLOW_INSECURE_DEV` is no longer used.
+
 A Model Context Protocol (MCP) server that provides Claude with access to IT Glue documentation and asset management.
 
 ## One-Click Deployment
@@ -31,9 +39,8 @@ export NODE_AUTH_TOKEN=$(gh auth token)   # or a PAT with read:packages
 npm install @wyre-ai/itglue-mcp
 ```
 
-The repo's `.npmrc` already points the `@wyre-ai` scope at GitHub Packages and
-reads the token from `NODE_AUTH_TOKEN`, so no further config is needed. The same applies
-to `npx @wyre-ai/itglue-mcp`.
+Upstream's `.npmrc` pointed the `@wyre-ai` scope at GitHub Packages. The GDS fork
+removed it: building this repo needs only the public npm registry.
 
 Or use the Docker image:
 
@@ -53,10 +60,9 @@ Copy [`.env.example`](.env.example) and set the variables below. Leave `CONDUIT_
 | `ITGLUE_BASE_URL` | Override the IT Glue API base URL (advanced) | No |
 | `MCP_TRANSPORT` | Transport: `stdio` (local) or `http` (remote). Defaults to `stdio` when run via `npx`/`node`, and to `http` in the Docker image. | No |
 | `MCP_HTTP_PORT` | Port for HTTP transport (default: `8080`) | No |
-| `MCP_HTTP_HOST` | Bind address when a real `CONDUIT_S2S_SECRET` is set. Unset keeps `0.0.0.0`, the historical container bind. The image and Compose set `0.0.0.0` inside the container. | No |
+| `MCP_HTTP_HOST` | Bind address. Unset keeps `0.0.0.0`, the historical container bind. The image and Compose set `0.0.0.0` inside the container. | No |
 | `AUTH_MODE` | `env` (read credentials from environment; image default) or `gateway` (read per-request credentials from HTTP headers; Compose default). Gateway mode never falls back to `ITGLUE_*`. | No |
-| `CONDUIT_S2S_SECRET` | Service-to-service secret for HTTP. The process logs an error and exits non-zero when this is empty or a known placeholder (`changeme`, `secret`, `replace-me`, `your-s2s-secret`, and the other example values). Generate one with `openssl rand -hex 32`. Compose will not start without it. The value is never logged. | Yes for HTTP |
-| `MCP_ALLOW_INSECURE_DEV` | Set to exactly `1` only for local development to start HTTP without `CONDUIT_S2S_SECRET`. The process logs a warning, does not enforce `X-Gateway-S2S`, and binds `127.0.0.1` only. A non-loopback `MCP_HTTP_HOST` refuses to start. A known placeholder secret still refuses to start. | No |
+| `CONDUIT_S2S_SECRET` | Service-to-service secret for HTTP. GDS fork: optional. Empty starts without S2S checks and logs one warning (see [GDS: conditional S2S auth](#gds-conditional-s2s-auth)). The process logs an error and exits non-zero when it is a known placeholder (`changeme`, `secret`, `replace-me`, `your-s2s-secret`, and the other example values). Generate one with `openssl rand -hex 32`. Compose will not start without it. The value is never logged. | No (GDS) |
 
 `/health` and `/healthz` stay unauthenticated and do not read credentials. The stdio transport does not use `CONDUIT_S2S_SECRET`.
 
@@ -78,7 +84,7 @@ curl -sS http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-In `AUTH_MODE=gateway`, `/mcp` also requires `X-ITGlue-API-Key` (or `X-API-Key`) or `X-ITGlue-JWT`. Those headers are the only credential source for that request. `AUTH_MODE=env` still requires the signed `X-Gateway-S2S` header, then uses `ITGLUE_API_KEY` and `ITGLUE_JWT` from the environment.
+In `AUTH_MODE=gateway`, `/mcp` also requires `X-ITGlue-API-Key` (or `X-API-Key`) or `X-ITGlue-JWT`. Those headers are the only credential source for that request. `AUTH_MODE=env` requires the signed `X-Gateway-S2S` header when `CONDUIT_S2S_SECRET` is set, then uses `ITGLUE_API_KEY` and `ITGLUE_JWT` from the environment.
 
 ### JWT fallback for document-folder operations
 
@@ -269,9 +275,9 @@ Or with Docker (local stdio):
 
 ## Remote Deployment (HTTP Streamable)
 
-For server/cloud deployments, run the server with the HTTP Streamable transport. The Docker image already defaults to `MCP_TRANSPORT=http` on port `8080` and listens on `0.0.0.0` inside the container. Startup refuses to run until `CONDUIT_S2S_SECRET` is a real secret. Publish the port on loopback unless a proxy sits in front. Two endpoints:
+For server/cloud deployments, run the server with the HTTP Streamable transport. The Docker image already defaults to `MCP_TRANSPORT=http` on port `8080` and listens on `0.0.0.0` inside the container. With `CONDUIT_S2S_SECRET` set, S2S is enforced; without it the GDS build starts in compatibility mode (see [GDS: conditional S2S auth](#gds-conditional-s2s-auth)). Publish the port on loopback unless a proxy sits in front. Two endpoints:
 
-- `POST /mcp` — MCP Streamable HTTP endpoint (stateless: a fresh server is created per request). Requires a valid `X-Gateway-S2S` header. See [HTTP authentication](#http-authentication).
+- `POST /mcp` — MCP Streamable HTTP endpoint (stateless: a fresh server is created per request). Requires a valid `X-Gateway-S2S` header when `CONDUIT_S2S_SECRET` is set. See [HTTP authentication](#http-authentication).
 - `GET /health` and `GET /healthz` — unauthenticated health checks that do not read credentials
 
 ### Env mode (single tenant)
@@ -327,7 +333,7 @@ Requests missing both `X-ITGlue-API-Key` and `X-ITGlue-JWT` receive a `401`. The
 
 ### Running without Docker
 
-The same transport works from an installed/built copy by setting `MCP_TRANSPORT=http`. It refuses to start until `CONDUIT_S2S_SECRET` is set:
+The same transport works from an installed/built copy by setting `MCP_TRANSPORT=http`. With `CONDUIT_S2S_SECRET` set, S2S is enforced:
 
 ```bash
 CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" \
@@ -335,11 +341,11 @@ CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" \
   npx @wyre-ai/itglue-mcp
 ```
 
-Local HTTP without a secret is development-only. It binds `127.0.0.1` and logs a warning. A non-loopback `MCP_HTTP_HOST` (including `0.0.0.0`) makes startup exit:
+Without a secret (GDS compatibility mode) it starts with one warning and no S2S check. Bind loopback, or publish the port on loopback only:
 
 ```bash
-MCP_TRANSPORT=http MCP_HTTP_HOST=127.0.0.1 MCP_ALLOW_INSECURE_DEV=1 \
-  npx @wyre-ai/itglue-mcp
+MCP_TRANSPORT=http MCP_HTTP_HOST=127.0.0.1 \
+  node dist/index.js
 ```
 
 ## Example Queries
